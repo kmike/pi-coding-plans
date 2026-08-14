@@ -16,50 +16,15 @@
  * ("│"), brackets can't collide with a neighbor's separator (tps's trailing
  * pipe, zai-web's conditional leading one).
  *
- * Kimi auto model switching (k3-256k ↔ k3)
- *
- * Kimi's k3 and k3-256k are the same model with different context windows
- * (1M vs 256K), and Moonshot preserves the KV cache across the switch. Two
- * automatic behaviors keep the session on the right tier — escalate when you
- * need the window, don't pay for it when you don't:
- *
- * Escalation (256K → 1M): when the 256K window fills up, escalating is
- * strictly better than compacting (no summarization loss, no cache drop).
- * The hook intercepts auto-compaction while k3-256k is active: switches the
- * model to k3 and cancels the compaction. Manual /compact is never
- * intercepted (explicit user intent), and once on k3 compaction proceeds
- * normally (nowhere left to escalate).
- *
- * Threshold compaction has no auto-retry, so the turn continues
- * uninterrupted. Overflow recovery would auto-retry after compacting;
- * canceling there means the user re-sends manually — but with 1M already
- * active, and it's rare (threshold escalation fires first).
- *
- * Fresh-session downgrade (1M → 256K): pi's setModel persists the model as
- * the global defaultModel, so an escalation (or an accidental manual pick)
- * leaks 1M — and its ~2× quota rate — into every subsequent session. On
- * session_start with no conversation yet (reason startup/new, only the
- * model_change/thinking_level_change meta entries pi writes at creation —
- * i.e. not -c/--continue, /resume, or /fork), switch back to k3-256k.
- * Mid-session model choices are never second-guessed (explicit user intent,
- * same rule as manual /compact), and neither are non-empty resumed sessions,
- * however small. Explicit CLI model selection (--model) and scoped model
- * lists without k3-256k (--models / enabledModels) are respected. Immediate
- * mid-session switches are left to /model — no dedicated command.
- *
- * Both behaviors share one persisted toggle (state lives at
- * ~/.pi/agent/kimi-state.json — see src/kimi-state.ts), flipped with
- * /kimi-auto [on|off] (bare toggles). While on, the status line shows a dim
- * "auto" tag after the plan name; the tag is the discoverable state
- * indicator, the command just flips it. Note that k3 (1M) burns quota at ~2×
- * the k3-256k rate (per Kimi's model docs) — mentioned in the escalation
- * notification.
+ * Kimi auto model switching (k3-256k ↔ k3) — escalate to 1M instead of
+ * compacting, downgrade fresh sessions back to 256K, /kimi-auto toggle — is
+ * a self-contained feature module: see src/kimi-auto.ts.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { zaiAdapter } from "./src/adapters/zai";
 import { createKimiAdapter } from "./src/adapters/kimi";
-import { loadState, saveState } from "./src/kimi-state";
+import { createKimiAuto } from "./src/kimi-auto";
 import type { PlanAdapter } from "./src/types";
 
 const STATUS_KEY = "coding-plans";
@@ -68,20 +33,15 @@ const POLL_MS = 60_000;
 // without waiting 3s. No effect in normal use.
 const AGENT_END_DEBOUNCE_MS = Number(process.env.PI_CODING_PLANS_DEBOUNCE_MS) || 3000;
 
-// --- kimi auto model switching ----------------------------------------------
-const KIMI_PROVIDER = "kimi-coding";
-const SMALL_MODEL = "k3-256k";
-const LARGE_MODEL = "k3";
-// Session entry types that only exist once a session has conversation
-// content — vs the model_change/thinking_level_change meta entries pi
-// appends to every session at creation (so they survive resume).
-const CONTENT_ENTRY_TYPES = new Set(["message", "custom_message", "compaction", "branch_summary"]);
-
 export default function (pi: ExtensionAPI) {
-	let auto = loadState().auto;
-	const persist = () => saveState({ auto });
+	// Self-contained kimi auto-switching feature (src/kimi-auto.ts): owns its
+	// state, /kimi-auto command, and its session_start/session_before_compact
+	// handlers. The runtime only reads isOn() (via the kimi adapter, for the
+	// status tag) and hands over renderStatus so a toggle repaints the tag on
+	// the same render.
+	const kimiAuto = createKimiAuto(pi, { renderStatus: (ctx) => render(ctx) });
 
-	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(() => auto)];
+	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn)];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
 	const state = new Map<PlanAdapter<any>, { cached: any; lastError: string | undefined }>(
 		adapters.map((a) => [a, { cached: undefined, lastError: undefined }]),
@@ -226,110 +186,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	/** Switch model by id within the kimi-coding provider. Returns true on success. */
-	async function switchModel(ctx: any, id: string): Promise<boolean> {
-		const target = ctx.modelRegistry.find(KIMI_PROVIDER, id);
-		if (!target) return false;
-		try {
-			return await pi.setModel(target);
-		} catch {
-			return false; // no API key, runner mid-teardown, …
-		}
-	}
-
-	/**
-	 * Fresh-session auto-downgrade (k3 → k3-256k). pi's setModel persists the
-	 * model as the global default, so an escalation (or an accidental manual
-	 * pick) leaks 1M into every subsequent session. Only undo that at a fresh
-	 * session boundary — mid-session model choices are explicit user intent
-	 * and are never second-guessed, and neither are resumed/continued
-	 * sessions (whatever their size).
-	 */
-	async function maybeDowngrade(reason: string, ctx: any): Promise<void> {
-		if (!auto) return;
-		if (reason !== "startup" && reason !== "new") return; // resume/fork/reload: leave as-is
-		const m = ctx.model;
-		if (m?.provider !== KIMI_PROVIDER || m?.id !== LARGE_MODEL) return;
-		// Explicit CLI model choice is user intent.
-		if (process.argv.some((a) => a === "--model" || a.startsWith("--model="))) return;
-		// Scoped model list (--models / enabledModels): only downgrade when
-		// k3-256k is actually in scope.
-		const scoped: any[] = (ctx.scopedModels as any[]) ?? [];
-		if (scoped.length > 0 && !scoped.some((s) => s?.model?.provider === KIMI_PROVIDER && s?.model?.id === SMALL_MODEL)) return;
-		// Fresh = no conversation content yet. A fresh session is NOT empty:
-		// pi appends model_change + thinking_level_change entries at creation,
-		// so an entry-count check never sees zero — absence of content entries
-		// is the real signal. A -c/--continue startup always has messages.
-		let fresh = false;
-		try {
-			fresh = ctx.sessionManager.getEntries().every((e: any) => !CONTENT_ENTRY_TYPES.has(e?.type));
-		} catch {
-			return; // can't tell → conservative, leave the model alone
-		}
-		if (!fresh) return;
-		if (await switchModel(ctx, SMALL_MODEL)) {
-			if (ctx.hasUI) {
-				ctx.ui.notify(`Fresh session — switched ${LARGE_MODEL} → ${SMALL_MODEL} (1M burns ~2× quota). /kimi-auto off to disable`, "info");
-			}
-		}
-	}
-
-	// /kimi-auto is registered lazily on the first session_start where a kimi
-	// key is resolvable, mirroring zai-web's registerToolsIfKeyPresent. The API
-	// key is not available in the factory (only in event handlers), so a command
-	// registered unconditionally would show in /help for users with no kimi
-	// provider configured (e.g. z.ai-only users) as a dead entry. registerCommand
-	// writes to a live registry map read at dispatch and autocomplete time, so a
-	// command registered here is visible immediately — the same mechanism
-	// registerTool relies on to advertise tools from turn 1.
-	let commandRegistered = false;
-	async function registerCommandIfKeyPresent(ctx: any): Promise<void> {
-		if (commandRegistered) return;
-		const key = await ctx.modelRegistry.getApiKeyForProvider(KIMI_PROVIDER);
-		if (!key) return;
-		commandRegistered = true;
-		pi.registerCommand("kimi-auto", {
-			description: "Auto model switching (k3-256k ↔ 1M on demand): /kimi-auto [on|off]",
-			handler: async (args, ctx) => {
-				const a = (args ?? "").trim().toLowerCase();
-				if (a === "on" || a === "off") auto = a === "on";
-				else if (a === "") auto = !auto;
-				else {
-					ctx.ui.notify(`Kimi auto switching is ${auto ? "on" : "off"} — /kimi-auto [on|off]`, "info");
-					return;
-				}
-				persist();
-				render(ctx); // the status-line "auto" tag follows immediately
-				ctx.ui.notify(
-					`Kimi auto model switching ${auto ? "on" : "off"} (escalate 256k → 1M instead of compacting; fresh sessions start back on 256k)`,
-					"info",
-				);
-			},
-		});
-	}
-
-	pi.on("session_start", async (event, ctx) => {
-		await registerCommandIfKeyPresent(ctx);
-		reconcile(ctx);
-		void maybeDowngrade(event.reason, ctx);
-	});
+	pi.on("session_start", (_event, ctx) => reconcile(ctx));
 	pi.on("model_select", (_e, ctx) => reconcile(ctx));
-	pi.on("session_before_compact", async (event, ctx) => {
-		if (!auto) return;
-		if (event.reason === "manual") return; // explicit /compact — never intercept
-		const m = ctx.model;
-		if (m?.provider !== KIMI_PROVIDER || m?.id !== SMALL_MODEL) return; // already on k3 or another provider
-		if (!(await switchModel(ctx, LARGE_MODEL))) return; // no model/key — let compaction proceed
-		if (ctx.hasUI) {
-			const hint = event.willRetry ? " — re-send to retry the interrupted turn" : "";
-			// "warning", not "info": pi's TUI replaces a status line in place when
-			// another one follows immediately, and the "Auto-compaction cancelled"
-			// status emitted right after our cancel would overwrite an info notice
-			// before it could ever be read. Warnings render as a distinct line.
-			ctx.ui.notify(`Context full — switched ${SMALL_MODEL} → ${LARGE_MODEL} (1M, ~2× quota rate) instead of compacting${hint}`, "warning");
-		}
-		return { cancel: true };
-	});
 	pi.on("agent_end", (_e, ctx) => {
 		if (!currentProvider) return;
 		if (debounce) clearTimeout(debounce);
