@@ -115,7 +115,14 @@ export default function (pi: ExtensionAPI) {
 		// edge pipe they can't collide with a neighbor's separator (tps's trailing
 		// "│", zai-web's conditional leading one), so the plan group reads as one
 		// chip no matter what surrounds it.
-		return theme.fg("dim", "[") + body + theme.fg("dim", "]");
+		//
+		// The trailing NBSP (U+00A0) widens the gap to the next segment to 2
+		// spaces. pi's footer sanitizes each status before joining segments with
+		// a single space — it collapses ASCII space runs (/ +/g → " ") and trims
+		// the string ends — so a plain trailing space is destroyed. NBSP survives
+		// both rules (the regex matches only " ", and trim() sees the ANSI reset
+		// code, not the NBSP), as long as it stays INSIDE the colored span.
+		return theme.fg("dim", "[") + body + theme.fg("dim", "]\u00A0");
 	}
 
 	function render(ctx: any) {
