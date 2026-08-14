@@ -1,0 +1,38 @@
+{
+  "name": "pi-coding-plans",
+  "version": "1.0.0",
+  "description": "Coding-plan usage in pi's footer — z.ai GLM Coding Plan and Kimi Code quota windows with pace projection; optional Kimi k3-256k ↔ 1M auto-switching",
+  "license": "MIT",
+  "author": "Mikhail Korobov",
+  "keywords": [
+    "pi-package"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kmike/pi-coding-plans.git"
+  },
+  "bugs": "https://github.com/kmike/pi-coding-plans/issues",
+  "homepage": "https://github.com/kmike/pi-coding-plans#readme",
+  "files": [
+    "index.ts",
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  },
+  "scripts": {
+    "test": "node test/run.mjs",
+    "prepublishOnly": "npm test"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
