@@ -3,8 +3,8 @@
 Coding-plan usage in [pi](https://github.com/earendil-works/pi)'s footer — one extension for the subscription plans you actually code against.
 
 ```
-12.3 tok/s  zai Pro 42% 3h · 11% 6d
-12.3 tok/s  Kimi Allegretto auto 3% 45m · 1% 6d
+12.3 tok/s  [zai Pro 42% 3h · 11% 6d]
+12.3 tok/s  [Kimi Allegretto · auto · 3% 45m · 1% 6d]
 ```
 
 Each quota window shows its used percentage (traffic-light colored by *pace*, not just level — see below) and the time until it resets. Only the plan matching the active model's provider is shown; plans you don't have configured are fully inert — nothing to enable, disable, or configure.
@@ -43,7 +43,7 @@ pi -e npm:pi-coding-plans                         # try once without installing
 
 ## Footer layout notes
 
-pi joins extension statuses on one line, sorted alphabetically by status key, separated by a single space. This extension's key is `coding-plans`, which sorts between [pi-tps-footer](https://github.com/kmike/pi-tps-footer) (`0-tps`) and zai-web (`zai-web-mcp`). It deliberately renders **no separator characters of its own** — neighbors like tps already emit their own `│`, and any fixed edge separator can double up with a neighbor's.
+pi joins extension statuses on one line, sorted alphabetically by status key, separated by a single space. This extension's key is `coding-plans`, which sorts between [pi-tps-footer](https://github.com/kmike/pi-tps-footer) (`0-tps`) and zai-web (`zai-web-mcp`). The segment is wrapped in dim `[ ]` so it's self-delineating on both edges — unlike an edge pipe, brackets can't double up with a neighbor's separator.
 
 Pairs well with:
 

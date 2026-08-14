@@ -11,12 +11,10 @@
  * Layout: pi joins extension statuses on one line, sorted alphabetically by
  * status key and separated by a single space (interactive footer.js). The key
  * "coding-plans" sorts between pi-tps-footer's "0-tps" and zai-web's
- * "zai-web-mcp". This extension renders NO separator of its own: segment
- * separators ("│") are currently owned by neighboring extensions, and any
- * fixed edge separator here can double up with a neighbor's (a leading pipe
- * collides with tps's trailing one; a trailing pipe collides with zai-web's
- * conditional leading one). The clean fix is pi joining statuses with a real
- * separator upstream — not per-extension pipe hacks.
+ * "zai-web-mcp". The segment is wrapped in dim [ ] brackets so it reads as
+ * one chip and is self-delineating on both edges — unlike a fixed edge pipe
+ * ("│"), brackets can't collide with a neighbor's separator (tps's trailing
+ * pipe, zai-web's conditional leading one).
  *
  * Kimi auto model switching (k3-256k ↔ k3)
  *
@@ -109,9 +107,15 @@ export default function (pi: ExtensionAPI) {
 		if (!adapter) return undefined;
 		const st = state.get(adapter)!;
 		const theme = ctx.ui.theme;
-		if (st.cached) return adapter.parts(ctx, st.cached).join(theme.fg("dim", "  ·  "));
-		if (st.lastError) return theme.fg("error", `${adapter.errorLabel} ${st.lastError}`);
-		return undefined;
+		let body: string | undefined;
+		if (st.cached) body = adapter.parts(ctx, st.cached).join(theme.fg("dim", "  ·  "));
+		else if (st.lastError) body = theme.fg("error", `${adapter.errorLabel} ${st.lastError}`);
+		if (!body) return undefined;
+		// Brackets make the segment self-delineating on both edges: unlike a fixed
+		// edge pipe they can't collide with a neighbor's separator (tps's trailing
+		// "│", zai-web's conditional leading one), so the plan group reads as one
+		// chip no matter what surrounds it.
+		return theme.fg("dim", "[") + body + theme.fg("dim", "]");
 	}
 
 	function render(ctx: any) {

@@ -269,7 +269,8 @@ await group("zai usage status lifecycle", async () => {
 	ok(qf.usages === 0 && qf.me === 0, `kimi endpoints untouched (got ${JSON.stringify(qf)})`);
 	const last = statuses[statuses.length - 1];
 	ok(last && last.key === "coding-plans" && /zai Pro/.test(last.text) && /42%/.test(last.text), `renders "zai Pro … 42%" (got ${JSON.stringify(last)})`);
-	ok(last && !/│/.test(last.text), `owns no separator (got ${JSON.stringify(last)})`);
+	ok(last && !/│/.test(last.text), `owns no pipe separator (got ${JSON.stringify(last)})`);
+	ok(last && last.text.startsWith("<dim>[</>") && last.text.endsWith("<dim>]</>"), `wrapped in dim brackets (got ${JSON.stringify(last)})`);
 
 	const before = qf.zai;
 	statuses.length = 0;
@@ -421,7 +422,8 @@ await group("kimi usage status lifecycle", async () => {
 	ok(last && /3%/.test(last.text) && /1%/.test(last.text), `renders both window pcts (got ${JSON.stringify(last)})`);
 	ok(last && last.text.indexOf("3%") < last.text.indexOf("1%"), `shorter window first (got ${JSON.stringify(last)})`);
 	ok(last && !/NaN/i.test(last.text), `no NaN in output (got ${JSON.stringify(last)})`);
-	ok(last && !/│/.test(last.text), `owns no separator (got ${JSON.stringify(last)})`);
+	ok(last && !/│/.test(last.text), `owns no pipe separator (got ${JSON.stringify(last)})`);
+	ok(last && last.text.startsWith("<dim>[</>") && last.text.endsWith("<dim>]</>"), `wrapped in dim brackets (got ${JSON.stringify(last)})`);
 
 	const before = qf.usages;
 	statuses.length = 0;
