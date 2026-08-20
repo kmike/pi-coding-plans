@@ -87,7 +87,7 @@ function hostFor(model?: { baseUrl?: string }): string {
 
 export const zaiAdapter: PlanAdapter<ZaiQuota> = {
 	provider: "zai",
-	errorLabel: "zai",
+	label: "zai",
 
 	async fetch(ctx: any, _cached: ZaiQuota | undefined, signal?: AbortSignal): Promise<ZaiQuota | undefined> {
 		const key = await ctx.modelRegistry.getApiKeyForProvider("zai");

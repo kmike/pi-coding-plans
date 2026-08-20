@@ -8,6 +8,13 @@
  * isn't active — or which have no API key configured — are fully inert:
  * nothing to configure, nothing to disable.
  *
+ * Provider switches swap the row synchronously: the old plan's stats
+ * vanish the moment the model changes, a dim "label …" placeholder covers
+ * the new plan's first fetch, and each plan keeps its cache across
+ * deactivation — switching back within the poll interval re-renders the
+ * cached row without refetching, so cycling through providers never fetches
+ * more often than the steady cadence.
+ *
  * Layout: pi joins extension statuses on one line, sorted alphabetically by
  * status key and separated by a single space (interactive footer.js). The key
  * "coding-plans" sorts between pi-tps-footer's "0-tps" and zai-web's
@@ -33,6 +40,22 @@ const POLL_MS = 60_000;
 // without waiting 3s. No effect in normal use.
 const AGENT_END_DEBOUNCE_MS = Number(process.env.PI_CODING_PLANS_DEBOUNCE_MS) || 3000;
 
+/**
+ * Per-plan lifecycle state. Caches survive deactivation (provider switch,
+ * session end): quota data is account-level and time-based, so a plan
+ * reactivated within POLL_MS re-renders its cached row without refetching.
+ */
+interface AdapterState {
+	cached: any;
+	lastError: string | undefined;
+	/** Epoch ms when `cached` was fetched — the freshness clock for switch-backs. */
+	fetchedAt: number | undefined;
+	/** Last fetch resolved "nothing to show" (no API key) — never placeholder this plan. */
+	silent: boolean;
+	/** First fetch in flight — statusText shows a dim "label …" placeholder. */
+	loading: boolean;
+}
+
 export default function (pi: ExtensionAPI) {
 	// Self-contained kimi auto-switching feature (src/kimi-auto.ts): owns its
 	// state, /kimi-auto command, and its session_start/session_before_compact
@@ -43,8 +66,8 @@ export default function (pi: ExtensionAPI) {
 
 	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn)];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
-	const state = new Map<PlanAdapter<any>, { cached: any; lastError: string | undefined }>(
-		adapters.map((a) => [a, { cached: undefined, lastError: undefined }]),
+	const state = new Map<PlanAdapter<any>, AdapterState>(
+		adapters.map((a) => [a, { cached: undefined, lastError: undefined, fetchedAt: undefined, silent: false, loading: false }]),
 	);
 
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -69,7 +92,8 @@ export default function (pi: ExtensionAPI) {
 		const theme = ctx.ui.theme;
 		let body: string | undefined;
 		if (st.cached) body = adapter.parts(ctx, st.cached).join(theme.fg("dim", "  ·  "));
-		else if (st.lastError) body = theme.fg("error", `${adapter.errorLabel} ${st.lastError}`);
+		else if (st.lastError) body = theme.fg("error", `${adapter.label} ${st.lastError}`);
+		else if (st.loading) body = theme.fg("dim", `${adapter.label} …`);
 		if (!body) return undefined;
 		// Brackets make the segment self-delineating on both edges: unlike a fixed
 		// edge pipe they can't collide with a neighbor's separator (tps's trailing
@@ -97,10 +121,14 @@ export default function (pi: ExtensionAPI) {
 		try {
 			st.cached = await adapter.fetch(ctx, st.cached, abortCtrl?.signal);
 			st.lastError = undefined;
+			st.loading = false;
+			if (st.cached) { st.fetchedAt = Date.now(); st.silent = false; }
+			else st.silent = true; // resolved "nothing to show" (no API key)
 		} catch (e: any) {
 			// Aborted by stop()/rebind — session is gone, ctx is stale. Don't record or render.
 			if (e?.name === "AbortError") return;
 			st.lastError = e?.message ? String(e.message).slice(0, 60) : "error";
+			st.loading = false;
 		}
 		// Session was replaced/reloaded/stopped while we were awaiting. The
 		// captured ctx is now stale; touching ctx.ui would throw.
@@ -145,16 +173,23 @@ export default function (pi: ExtensionAPI) {
 			if (debounce) { clearTimeout(debounce); debounce = undefined; }
 			gen++; // new generation owns this session; invalidates stray refreshes
 			abortCtrl = new AbortController();
-			if (p !== currentProvider) {
-				// Provider switch: drop the previous plan's cache so its stale row
-				// never flashes in the new provider's session.
-				for (const [a, st] of state) {
-					if (a.provider !== p) { st.cached = undefined; st.lastError = undefined; }
-				}
-			}
 			currentProvider = p;
 			boundCtx = ctx;
-			refresh(ctx);
+			// Repaint synchronously on the switch itself, so the previous
+			// provider's row can't linger while the new plan's fetch is in
+			// flight: renders the new plan's cached row if it has one, a dim
+			// "label …" placeholder while its first fetch runs, or nothing for
+			// a plan that already resolved to nothing (no API key).
+			const st = state.get(byProvider.get(p)!)!;
+			st.loading = !st.cached && !st.lastError && !st.silent;
+			render(ctx);
+			// Refetch only with nothing to show or a cache older than the poll
+			// interval: switching back to a plan whose data is still fresh
+			// re-renders it without a request, so cycling through providers never
+			// fetches more often than the usual cadence. A stale cache still
+			// renders above (reset tags recompute from Date.now()) and is
+			// replaced when the in-flight fetch lands.
+			if (!st.cached || Date.now() - (st.fetchedAt ?? 0) >= POLL_MS) refresh(ctx);
 			timer = setInterval(() => refresh(ctx), POLL_MS);
 		} else {
 			render(ctx);
@@ -175,10 +210,10 @@ export default function (pi: ExtensionAPI) {
 		}
 		currentProvider = undefined;
 		boundCtx = undefined;
-		for (const st of state.values()) {
-			st.cached = undefined;
-			st.lastError = undefined;
-		}
+		// Caches are kept: quota data is account-level and freshness is
+		// time-based, so a plan deactivated moments ago — by a provider switch
+		// or a session end — still has data worth rendering instantly on
+		// reactivation, without a refetch.
 		try {
 			ctx?.ui?.setStatus(STATUS_KEY, undefined);
 		} catch {

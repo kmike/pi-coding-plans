@@ -9,7 +9,7 @@ Coding-plan usage in [pi](https://github.com/earendil-works/pi)'s footer — kee
 
 Each window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate.
 
-The row appears only while a model from that plan is active — plans you don't use are never shown, and there is nothing to configure.
+The row appears only while a model from that plan is active — plans you don't use are never shown, and there is nothing to configure. Switching models swaps the row instantly (a dim `…` placeholder covers a plan's first fetch), and each plan remembers its recent data, so cycling between providers never refetches more often than the usual once-a-minute poll.
 
 ## Supported plans
 

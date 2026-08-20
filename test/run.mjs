@@ -393,12 +393,19 @@ await group("zai usage status survives a stale ctx", async () => {
 	await new Promise((r) => setTimeout(r, 40));
 	ok(qf.zai === after, `stale ctx halts polling — no further fetch (got ${qf.zai}, want ${after})`);
 
-	// And the next session_start with a fresh ctx rebinds and resumes polling —
-	// the halt is recoverable, not a permanent dead state.
+	// And the next session_start with a fresh ctx rebinds and resumes — the
+	// halt is recoverable, not a permanent dead state. The row returns from the
+	// still-fresh cache without a refetch (switch-back reuse); the fetch path
+	// is proven recovered by the next agent_end refresh.
 	const fresh = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
 	await fire("session_start", {}, fresh.ctx);
+	const revived = fresh.statuses[fresh.statuses.length - 1];
+	ok(revived && /zai Pro/.test(revived.text), `row restored from cache on rebind (got ${JSON.stringify(revived)})`);
 	await new Promise((r) => setTimeout(r, 20));
-	ok(qf.zai === after + 1, `session_start rebinds after a stale-ctx halt (got ${qf.zai}, want ${after + 1})`);
+	ok(qf.zai === after, `fresh cache reused — no refetch on rebind (got ${qf.zai}, want ${after})`);
+	await fire("agent_end", {}, fresh.ctx);
+	await new Promise((r) => setTimeout(r, 40)); // debounce (10ms) + fetch
+	ok(qf.zai === after + 1, `fetch path recovered after the halt (got ${qf.zai}, want ${after + 1})`);
 });
 
 // ═══ kimi adapter ════════════════════════════════════════════════════════════
@@ -536,8 +543,13 @@ await group("kimi usage status survives a stale ctx", async () => {
 
 	const fresh = usageCtx("kimi-coding");
 	await fire("session_start", {}, fresh.ctx);
+	const revived = fresh.statuses[fresh.statuses.length - 1];
+	ok(revived && /Kimi/.test(revived.text), `row restored from cache on rebind (got ${JSON.stringify(revived)})`);
 	await new Promise((r) => setTimeout(r, 20));
-	ok(qf.usages === after + 1, `session_start rebinds after a stale-ctx halt (got ${qf.usages}, want ${after + 1})`);
+	ok(qf.usages === after, `fresh cache reused — no refetch on rebind (got ${qf.usages}, want ${after})`);
+	await fire("agent_end", {}, fresh.ctx);
+	await new Promise((r) => setTimeout(r, 40)); // debounce (10ms) + fetch
+	ok(qf.usages === after + 1, `fetch path recovered after the halt (got ${qf.usages}, want ${after + 1})`);
 });
 
 // ═══ cross-plan ══════════════════════════════════════════════════════════════
@@ -563,6 +575,97 @@ await group("provider switch swaps the plan row", async () => {
 	ok(last && /Kimi/.test(last.text), `kimi row after switch (got ${JSON.stringify(last)})`);
 	ok(last && !/zai Pro/.test(last.text), `no stale zai row (got ${JSON.stringify(last)})`);
 	ok(qf.usages === 1, `kimi fetched on switch (got ${JSON.stringify(qf)})`);
+});
+
+// ─── 7b. switch behavior: immediate swap, fresh reuse, stale refetch ──────
+await group("provider switch is immediate and cache-aware", async () => {
+	const { pi, fire } = fakePi();
+	ext(pi);
+	const qf = { usages: 0, me: 0, zai: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf });
+
+	// zai active, row rendered.
+	const z = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	await fire("session_start", {}, z.ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.zai === 1, "sanity: zai fetched once");
+
+	// Switch to kimi: the zai row is replaced synchronously — before kimi's
+	// fetch lands — by a dim "Kimi …" placeholder (first fetch in flight).
+	const k = usageCtx("kimi-coding", "k3");
+	await fire("model_select", {}, k.ctx);
+	const immediate = k.statuses[k.statuses.length - 1];
+	ok(immediate && /Kimi/.test(immediate.text) && /…/.test(immediate.text), `immediate placeholder while fetching (got ${JSON.stringify(immediate)})`);
+	ok(!/zai Pro/.test(immediate.text), `old provider's row gone immediately (got ${JSON.stringify(immediate)})`);
+	await new Promise((r) => setTimeout(r, 20));
+	const landed = k.statuses[k.statuses.length - 1];
+	ok(landed && /Allegretto/.test(landed.text) && !/…/.test(landed.text), `placeholder replaced by the real row (got ${JSON.stringify(landed)})`);
+
+	// Switch back to zai within the poll window: the cached row returns
+	// instantly, with no refetch — cycling providers must not over-fetch.
+	const before = qf.zai;
+	const z2 = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	await fire("model_select", {}, z2.ctx);
+	const back = z2.statuses[z2.statuses.length - 1];
+	ok(back && /zai Pro/.test(back.text) && /42%/.test(back.text), `zai row restored from cache instantly (got ${JSON.stringify(back)})`);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.zai === before, `no refetch while the cache is fresh (got ${qf.zai}, want ${before})`);
+
+	// Once the cache is older than the poll window, switch-back refetches.
+	// The staleness decision is synchronous in reconcile, so Date.now is only
+	// patched across the fire — never across an await (fetchedAt must stamp
+	// with the real clock).
+	const realNow = Date.now;
+	Date.now = () => realNow() + 61_000;
+	const z3 = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	const fired = fire("model_select", {}, z3.ctx);
+	Date.now = realNow;
+	await fired;
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.zai === before + 1, `stale cache refetches on switch-back (got ${qf.zai}, want ${before + 1})`);
+
+	// Cycling through a non-plan provider also keeps the cache: the row is
+	// removed immediately (stop) but the data survives for the return trip.
+	const op = usageCtx("opencode-go", "glm-5.2", { zaiKey: "KEY" });
+	await fire("model_select", {}, op.ctx);
+	const cleared = op.statuses[op.statuses.length - 1];
+	ok(cleared && cleared.text === undefined, `row removed immediately on a non-plan provider (got ${JSON.stringify(cleared)})`);
+	const b2 = qf.zai;
+	const z4 = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	await fire("model_select", {}, z4.ctx);
+	const back4 = z4.statuses[z4.statuses.length - 1];
+	ok(back4 && /zai Pro/.test(back4.text), `row restored after a non-plan detour (got ${JSON.stringify(back4)})`);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.zai === b2, `no refetch after a non-plan detour within the poll window (got ${qf.zai}, want ${b2})`);
+});
+
+// ─── 7c. a keyless plan never flashes the placeholder on reactivation ─────
+// fetch() resolving undefined ("nothing to show": no API key) is remembered,
+// so reactivating such a plan renders blank immediately — the "…"
+// placeholder is for plans that will actually show data. (The very first
+// activation may flash briefly until the key check resolves; there is no
+// sync way to know a key is absent.)
+await group("keyless plan never flashes the placeholder on reactivation", async () => {
+	const { pi, fire } = fakePi();
+	ext(pi);
+	const { ctx: kctx, statuses } = usageCtx("kimi-coding", "k3", { kimiKey: null });
+	await fire("session_start", {}, kctx);
+	await new Promise((r) => setTimeout(r, 20));
+	const quiet = statuses[statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `keyless plan renders nothing (got ${JSON.stringify(quiet)})`);
+
+	// Detour via a keyed plan, then back: the immediate render must be blank,
+	// not "Kimi …".
+	const z = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	await fire("model_select", {}, z.ctx);
+	await new Promise((r) => setTimeout(r, 20)); // zai row lands
+	const back = usageCtx("kimi-coding", "k3", { kimiKey: null });
+	await fire("model_select", {}, back.ctx);
+	const imm = back.statuses[back.statuses.length - 1];
+	ok(imm && imm.text === undefined, `no placeholder flash on reactivation (got ${JSON.stringify(imm)})`);
+	await new Promise((r) => setTimeout(r, 20));
+	const still = back.statuses[back.statuses.length - 1];
+	ok(!still || still.text === undefined, `stays silent after the key check resolves (got ${JSON.stringify(still)})`);
 });
 
 // ═══ kimi auto model switching ═══════════════════════════════════════════════

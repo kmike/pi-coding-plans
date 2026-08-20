@@ -9,8 +9,11 @@
 export interface PlanAdapter<C> {
 	/** pi provider id this plan activates on (matches ctx.model.provider). */
 	provider: string;
-	/** Label for the error line, rendered as `${errorLabel} ${err}`. */
-	errorLabel: string;
+	/**
+	 * Label prefix — starts the error line (`label ${err}`) and the dim
+	 * first-fetch placeholder (`label …`).
+	 */
+	label: string;
 	/**
 	 * Fetch current usage. `cached` is this adapter's previous value, so
 	 * slow-changing auxiliary data can ride along instead of being refetched

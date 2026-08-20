@@ -175,7 +175,7 @@ async function fetchLevel(ctx: any, signal?: AbortSignal): Promise<string | unde
 export function createKimiAdapter(getAuto: () => boolean): PlanAdapter<KimiCache> {
 	return {
 		provider: "kimi-coding",
-		errorLabel: "Kimi",
+		label: "Kimi",
 
 		async fetch(ctx: any, cached: KimiCache | undefined, signal?: AbortSignal): Promise<KimiCache | undefined> {
 			// /me (plan name) rides along only until we have it — it rarely
