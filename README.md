@@ -18,7 +18,7 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 | pi provider | API key | What you see |
 |---|---|---|
 | `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
-| `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name, `peak` tag during weekday peak hours |
+| `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
 
 (The z.ai China endpoint, `zai-coding-cn`, is not supported yet.)
 

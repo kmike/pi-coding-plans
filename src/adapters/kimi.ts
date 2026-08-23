@@ -114,25 +114,14 @@ function parsePayload(json: any): ParsedRow[] {
 	return rows;
 }
 
-// --- peak hours -------------------------------------------------------------
-// 429 "engine is currently overloaded" errors are more likely 14:00–17:00 on
-// weekdays (timezone unstated; Beijing assumed, consistent with Moonshot
-// being CN-based and Beijing observing no DST). Unlike z.ai's peak window
-// this does NOT affect quota or billing — it's a transient capacity caveat —
-// so the tag is dim, shown only during the window.
-// Source: https://www.kimi.com/code/docs/en/kimi-code/error-reference.html
-//
-// (No quota-rate marker for k3: its ~2× rate vs k3-256k is explicit
+// (No peak-hours tag here, unlike zai.ts: kimi's docs say weekday peak is
+// merely when 429 "engine is currently overloaded" errors are more likely —
+// it does not affect quota or billing, so it doesn't belong in a quota
+// footer. https://www.kimi.com/code/docs/en/kimi-code/error-reference.html
+// No quota-rate marker for k3 either: its ~2× rate vs k3-256k is explicit
 // model-tier pricing the user chose, not a hidden time-based multiplier
 // like z.ai's. The rate is mentioned once in the escalation notification,
 // where the switch is implicit.)
-function isPeakHours(now: Date): boolean {
-	const bj = new Date(now.getTime() + 8 * 3_600_000); // shift to Beijing wall time
-	const day = bj.getUTCDay(); // 0=Sun … 6=Sat
-	if (day === 0 || day === 6) return false;
-	const h = bj.getUTCHours();
-	return h >= 14 && h < 17;
-}
 
 function endpointUrl(ctx: any, path: string): string {
 	try {
@@ -194,7 +183,6 @@ export function createKimiAdapter(getAuto: () => boolean): PlanAdapter<KimiCache
 			// Brand casing per kimi.com / docs ("Kimi Code", "Kimi membership").
 			const parts = [theme.fg("dim", `Kimi${cached.level ? ` ${cached.level}` : ""}`)];
 			if (getAuto()) parts.push(theme.fg("dim", "auto")); // auto model switching indicator
-			if (isPeakHours(new Date())) parts.push(theme.fg("dim", "peak"));
 			for (const row of cached.rows) {
 				if (row.limit <= 0) continue;
 				const pct = Math.round((row.used / row.limit) * 100);
