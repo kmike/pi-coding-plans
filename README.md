@@ -9,14 +9,18 @@ Coding-plan usage in [pi](https://github.com/earendil-works/pi)'s footer — kee
 
 Each window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate.
 
-The row appears only while a model from that plan is active — plans you don't use are never shown, and there is nothing to configure. Switching models swaps the row instantly (a dim `…` placeholder covers a plan's first fetch), and each plan remembers its recent data, so cycling between providers never refetches more often than the usual once-a-minute poll.
+## Zero configuration
 
-## Supported plans
+There is nothing to set up or enable. As soon as a supported provider is configured and a model from its plan is active, the footer row appears; switch to another model and it disappears. Plans you don't use are never shown.
 
-| Plan | What you see |
-|---|---|
-| [z.ai GLM Coding Plan](https://z.ai/subscribe) | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
-| [Kimi Code](https://www.kimi.com/code) | 5-hour and weekly quota, plan name, `peak` tag during weekday peak hours |
+## Supported providers
+
+| pi provider | API key | What you see |
+|---|---|---|
+| `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
+| `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name, `peak` tag during weekday peak hours |
+
+(The z.ai China endpoint, `zai-coding-cn`, is not supported yet.)
 
 ## Kimi auto model switching
 
