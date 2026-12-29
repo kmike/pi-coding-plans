@@ -5,6 +5,7 @@ Coding-plan usage in [pi](https://github.com/earendil-works/pi)'s footer — kee
 ```
 [zai Pro 42% 3h · 11% 6d]
 [Kimi Allegretto · auto · 3% 45m · 1% 6d]
+[OpenCode Go 30% 3h · 50% 4d · 80% 20d]
 ```
 
 Each window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate.

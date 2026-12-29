@@ -12,6 +12,11 @@
  *           monthly: { status, percent, resetsAt },  // billing-cycle allowance
  *         } }
  *
+ * OpenCode's own client still reads the older /zen/go/v1/usage path; both
+ * answer the same payload today, so fetch falls back to it on a 404. HTTP 401
+ * is a bad key; 403 means the key isn't covered by a Go subscription and its
+ * JSON error message is shown instead of a bare status code.
+ *
  * The Go model catalogue publishes the time-based multipliers in each model's
  * cost metadata:
  *
@@ -35,11 +40,15 @@
 import { windowPart } from "../format";
 import type { PlanAdapter } from "../types";
 
-/** Window lengths in hours for the three Go meters. */
+const LABEL = "OpenCode Go";
+
+/** Window lengths in hours. Monthly is the average Gregorian month: the
+ *  billing cycle varies 28–31 days and the payload has only resetsAt, no
+ *  cycle start. */
 const METERS: ReadonlyArray<readonly [key: string, windowH: number]> = [
 	["rolling", 5],
 	["weekly", 168],
-	["monthly", 720], // billing cycle, approximated as 30d (the API exposes reset time, not start)
+	["monthly", 730],
 ];
 
 interface GoRow {
@@ -97,24 +106,43 @@ function parseUsage(json: any): OpenCodeGoQuota {
 	return { rows };
 }
 
+const USAGE_PATHS = ["/inference/go/v1/usage", "/zen/go/v1/usage"];
+
+async function fetchUsage(key: string, origin: string, signal?: AbortSignal): Promise<any> {
+	let res: Response | undefined;
+	for (const path of USAGE_PATHS) {
+		res = await fetch(`${origin}${path}`, {
+			headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+			signal,
+		});
+		if (res.status !== 404) break;
+	}
+	if (!res) throw new Error("request failed");
+	if (!res.ok) {
+		if (res.status === 403) {
+			// The JSON error explains why the key isn't covered; the footer
+			// prefix already carries the brand, so drop a leading "OpenCode Go ".
+			const msg = await res.json().then((j: any) => j?.error?.message).catch(() => undefined);
+			if (typeof msg === "string" && msg) throw new Error(msg.replace(/^OpenCode Go\s+/, ""));
+		}
+		throw new Error(`HTTP ${res.status}`);
+	}
+	return res.json();
+}
+
 export const opencodeGoAdapter: PlanAdapter<OpenCodeGoQuota> = {
 	provider: "opencode-go",
-	label: "OpenCode Go",
+	label: LABEL,
 
 	async fetch(ctx: any, _cached: OpenCodeGoQuota | undefined, signal?: AbortSignal): Promise<OpenCodeGoQuota | undefined> {
 		const key = await ctx.modelRegistry.getApiKeyForProvider("opencode-go");
 		if (!key) return undefined;
-		const res = await fetch(`${originFor(ctx)}/inference/go/v1/usage`, {
-			headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-			signal,
-		});
-		if (!res.ok) throw new Error(`HTTP ${res.status}`);
-		return parseUsage(await res.json());
+		return parseUsage(await fetchUsage(key, originFor(ctx), signal));
 	},
 
 	parts(ctx: any, cached: OpenCodeGoQuota): string[] {
 		const theme = ctx.ui.theme;
-		const parts = [theme.fg("dim", "OpenCode Go")];
+		const parts = [theme.fg("dim", LABEL)];
 		if (showPeakTag(new Date(), ctx.model?.id)) parts.push(theme.fg("warning", "peak"));
 		for (const row of cached.rows) {
 			parts.push(windowPart(theme, row.pct, row.windowH, row.resetMs - Date.now()));

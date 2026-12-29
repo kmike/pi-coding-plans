@@ -246,7 +246,7 @@ const goPayload = ({ rolling = 30, weekly = 50, monthly = 60 } = {}) => ({
 });
 
 // Fetch router covering all four endpoints. counters: { usages, me, zai, go }.
-const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)], meFails = false, go = goPayload() } = {}) =>
+const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)], meFails = false, go = goPayload(), goStatus = 200, goBody = undefined } = {}) =>
 	async (url) => {
 		const u = String(url);
 		if (u.endsWith("/coding/v1/usages")) {
@@ -263,8 +263,11 @@ const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(4
 			if (counters) counters.zai++;
 			return jsonResponse(zaiPayload(zaiLimits));
 		}
-		if (u.endsWith("/inference/go/v1/usage")) {
-			if (counters) counters.go++;
+		if (u.endsWith("/inference/go/v1/usage") || u.endsWith("/zen/go/v1/usage")) {
+			if (counters) counters.go = (counters.go ?? 0) + 1;
+			if (goStatus !== 200) {
+				return { ok: false, status: goStatus, headers: new Headers({ "content-type": "application/json" }), json: async () => goBody ?? {} };
+			}
 			return jsonResponse(go);
 		}
 		return { ok: false, status: 404, headers: new Headers(), text: async () => "" };
@@ -385,6 +388,59 @@ await group("opencode-go usage status lifecycle", async () => {
 	await new Promise((r) => setTimeout(r, 20));
 	const errored = statuses[statuses.length - 1];
 	ok(errored && /OpenCode Go unexpected response/.test(errored.text), `malformed payload shows an error (got ${JSON.stringify(errored)})`);
+});
+
+// ─── 0e. opencode-go edge cases: exhausted/empty meters, 403, path fallback ──
+await group("opencode-go usage status edge cases", async () => {
+	// A rate-limited (100%) weekly meter and a 0% rolling meter with no
+	// resetsAt must render cleanly — red/bold at 100%, no "NaNd" at 0%.
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" });
+	const payload = {
+		usage: {
+			rolling: { status: "ok", percent: 0 },
+			weekly: { status: "rate-limited", percent: 100, resetsAt: iso(2 * 24 * 3600 * 1000) },
+			monthly: { status: "ok", percent: 83, resetsAt: iso(28 * 24 * 3600 * 1000) },
+		},
+	};
+	globalThis.fetch = fetchRouter({ go: payload });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	let last = statuses[statuses.length - 1];
+	ok(last && /0%/.test(last.text) && !/NaN/.test(last.text), `0% without resetsAt renders no NaN (got ${JSON.stringify(last)})`);
+	ok(last && /<error>\*100%\*<\/>/.test(last.text), `rate-limited 100% is bold red (got ${JSON.stringify(last)})`);
+
+	// 403 with an entitlement message: shown as a short error, not "HTTP 403",
+	// and without doubling the "OpenCode Go" label prefix.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" }));
+	globalThis.fetch = fetchRouter({
+		goStatus: 403,
+		goBody: { type: "error", error: { type: "EntitlementError", message: "OpenCode Go subscription required." } },
+	});
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /OpenCode Go subscription required/.test(last.text), `403 entitlement message shown (got ${JSON.stringify(last)})`);
+	ok(last && !/OpenCode Go OpenCode Go/.test(last.text), `label not doubled (got ${JSON.stringify(last)})`);
+
+	// 404 on the documented path falls back to the older /zen path.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" }));
+	const seen = [];
+	globalThis.fetch = async (url) => {
+		seen.push(String(url));
+		if (String(url).endsWith("/inference/go/v1/usage")) return { ok: false, status: 404, headers: new Headers(), text: async () => "" };
+		return jsonResponse(goPayload());
+	};
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(seen.length === 2 && seen[1].endsWith("/zen/go/v1/usage"), `404 falls back to /zen usage path (got ${JSON.stringify(seen)})`);
+	last = statuses[statuses.length - 1];
+	ok(last && /30%/.test(last.text), `fallback payload renders (got ${JSON.stringify(last)})`);
 });
 
 // ─── 1. zai lifecycle: session_start shows, session_shutdown clears ──────────
