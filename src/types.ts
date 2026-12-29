@@ -1,8 +1,7 @@
 /**
  * A usage adapter: knows how to fetch one provider's quota or balance and
  * render it as footer row parts. The runtime in index.ts owns the lifecycle
- * (activation, polling, stale-ctx guards) — an adapter is just these four
- * members.
+ * (activation, polling, stale-ctx guards) — an adapter is just these members.
  *
  * Adding support for another provider = a new adapter module in
  * src/adapters/ implementing this interface + one line in index.ts.
@@ -15,6 +14,13 @@ export interface PlanAdapter<C> {
 	 * first-fetch placeholder (`label …`).
 	 */
 	label: string;
+	/**
+	 * Optional gate on the active model: return false when the provider's
+	 * active model is not covered by this plan (default: all models). E.g.
+	 * Vercel Token Pass covers only featured models on the gateway, while
+	 * other gateway models bill standard AI Gateway credits.
+	 */
+	matches?(ctx: any): boolean;
 	/**
 	 * Fetch current usage. `cached` is this adapter's previous value, so
 	 * slow-changing auxiliary data can ride along instead of being refetched
