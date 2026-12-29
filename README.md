@@ -3,7 +3,7 @@
 Coding-plan usage and prepaid credit balances in [pi](https://github.com/earendil-works/pi)'s footer — keep an eye on your quota or balance while you work.
 
 ```
-[zai Pro 42% 3h · 11% 6d]
+[zai Pro V3 42% 3h · 11% 6d]
 [Kimi Allegretto · auto · 3% 45m · 1% 6d]
 [OpenRouter · $75.25]
 ```
@@ -18,7 +18,7 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 
 | pi provider | API key | What you see |
 |---|---|---|
-| `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
+| `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly quota, plan tier and generation (V1/V2/V3), `peak` tag during weekday peak hours |
 | `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
 | `openrouter` — OpenRouter | `OPENROUTER_API_KEY` or `/login openrouter` | Remaining prepaid credit balance in USD, capped by any per-key limit |
 

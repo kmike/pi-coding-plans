@@ -10,6 +10,17 @@
  * The monthly MCP-call budget (TIME_LIMIT entries) is deliberately skipped —
  * it's consumed by web_search/web_fetch, independent of the active model and
  * of these token budgets, and is shown by the zai-web extension instead.
+ *
+ * The plan generation (V1/V2/V3) comes from a second endpoint:
+ *
+ *   GET {host}/api/biz/subscription/list   (Authorization: Bearer <ZAI_API_KEY>)
+ *
+ *   data[] entries carry `status` ("VALID") and `version` ("V2", "V3", …).
+ *   The quota endpoint's `level` is only the tier (lite/pro/max); the quota
+ *   window types distinguish V3 credits (CREDIT_LIMIT) from legacy V1/V2
+ *   tokens (TOKENS_LIMIT), but not V1 from V2. The subscription fetch is
+ *   best-effort: on failure the row still renders (falling back to V3 when
+ *   the quota payload has CREDIT_LIMIT windows).
  */
 
 import { windowPart } from "../format";
@@ -18,14 +29,15 @@ import type { PlanAdapter } from "../types";
 // --- GLM Coding Plan peak hours (plan-agnostic window indicator) -------------
 // During Mon–Fri 14:00–18:00 Singapore Standard Time (UTC+8) GLM Coding Plan
 // quota burns faster than off-peak — but the exact rate depends on plan
-// generation (Legacy V2 / Team: 3× for GLM-5.2 / GLM-5-Turbo, 1× for the rest;
-// new credits plan: 1× peak, 0.5× off-peak for every model). The API exposes no
-// plan-generation field (only the tier "level"), so rather than hardcode one
-// plan's rate we show a plan-agnostic "peak" tag during the window and leave the
-// number unspecified — correct out of the box for every plan, with no
-// owner-specific assumptions. The tag is warning-colored, NOT dim like the kimi
-// adapter's peak tag: kimi's peak is only a 429-overload hint with no quota
-// effect, whereas z.ai's peak window genuinely consumes quota faster.
+// generation and model (Legacy V2 / Team: 3× for GLM-5.2 / GLM-5-Turbo, 1× for
+// the rest; new credits plan: 1× peak, 0.5× off-peak for every model). The plan
+// generation is shown in the label, but the exact multiplier still varies by
+// model, so rather than hardcode one rate we show a plan-agnostic "peak" tag
+// during the window and leave the number unspecified — correct out of the box
+// for every plan, with no owner-specific assumptions. The tag is warning-colored,
+// NOT dim like the kimi adapter's peak tag: kimi's peak is only a 429-overload
+// hint with no quota effect, whereas z.ai's peak window genuinely consumes quota
+// faster.
 //
 // Window: Mon–Fri 14:00–18:00 SGT = Mon–Fri 06:00–10:00 UTC. SGT observes no
 // DST, so the UTC window is stable year-round and the SGT weekday matches the
@@ -69,9 +81,16 @@ interface ZaiLimit {
 	nextResetTime: number; // epoch ms
 }
 
+interface ZaiSubscription {
+	status?: string;
+	version?: string;
+}
+
 export interface ZaiQuota {
 	limits: ZaiLimit[];
 	level: string;
+	/** Plan generation tag: V1, V2, V3, … (absent when neither source reports it). */
+	version?: string;
 }
 
 const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
@@ -85,6 +104,29 @@ function hostFor(model?: { baseUrl?: string }): string {
 	return "https://api.z.ai";
 }
 
+/** Plan generation from the subscription list: first VALID entry with a V<n> version. */
+async function fetchSubscriptionVersion(host: string, key: string, signal?: AbortSignal): Promise<string | undefined> {
+	const res = await fetch(`${host}/api/biz/subscription/list`, {
+		headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+		signal,
+	});
+	if (!res.ok) return undefined;
+	const json: any = await res.json();
+	if (!json?.success && json?.code !== 200) return undefined;
+	const subs: ZaiSubscription[] = Array.isArray(json?.data) ? json.data : [];
+	for (const s of subs) {
+		if (String(s?.status).toUpperCase() !== "VALID") continue;
+		const v = typeof s?.version === "string" ? s.version.trim().toUpperCase() : "";
+		if (/^V\d+$/.test(v)) return v;
+	}
+	return undefined;
+}
+
+/** Credits windows prove a V3 plan when the subscription fetch fails. */
+function versionFromLimits(limits: ZaiLimit[]): string | undefined {
+	return limits.some((l) => l.type === "CREDIT_LIMIT") ? "V3" : undefined;
+}
+
 export const zaiAdapter: PlanAdapter<ZaiQuota> = {
 	provider: "zai",
 	label: "zai",
@@ -92,17 +134,30 @@ export const zaiAdapter: PlanAdapter<ZaiQuota> = {
 	async fetch(ctx: any, _cached: ZaiQuota | undefined, signal?: AbortSignal): Promise<ZaiQuota | undefined> {
 		const key = await ctx.modelRegistry.getApiKeyForProvider("zai");
 		if (!key) return undefined;
-		const url = `${hostFor(ctx.model)}/api/monitor/usage/quota/limit`;
-		const res = await fetch(url, { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" }, signal });
+		const host = hostFor(ctx.model);
+		const headers = { Authorization: `Bearer ${key}`, Accept: "application/json" };
+		// Fetch both in parallel; the subscription version is best-effort and
+		// must never take down the quota row.
+		const [res, version] = await Promise.all([
+			fetch(`${host}/api/monitor/usage/quota/limit`, { headers, signal }),
+			fetchSubscriptionVersion(host, key, signal).catch(() => undefined),
+		]);
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		const json: any = await res.json();
 		if (!json?.success && json?.code !== 200) throw new Error(json?.msg || "request failed");
-		return { limits: json.data?.limits ?? [], level: json.data?.level ?? "" };
+		const limits: ZaiLimit[] = json.data?.limits ?? [];
+		return {
+			limits,
+			level: json.data?.level ?? "",
+			version: version ?? versionFromLimits(limits),
+		};
 	},
 
 	parts(ctx: any, cached: ZaiQuota): string[] {
 		const theme = ctx.ui.theme;
-		const parts = [theme.fg("dim", `zai${cached.level ? ` ${cap(cached.level)}` : ""}`)];
+		const parts = [
+			theme.fg("dim", `zai${cached.level ? ` ${cap(cached.level)}` : ""}${cached.version ? ` ${cached.version}` : ""}`),
+		];
 		// Plan-agnostic peak-window indicator (see isPeakHours). Warning-colored,
 		// not dim like kimi's peak tag: z.ai's peak window genuinely burns quota
 		// faster (Legacy V2: 3× on advanced models; new plan: 1× vs 0.5× off-peak),

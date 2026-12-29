@@ -14,9 +14,9 @@
 //     setStatus calls — including the stale-ctx regression that used to crash
 //     the host with an unhandled rejection.
 //
-// No network is hit: the /api/monitor/usage/quota/limit (z.ai),
-// /coding/v1/usages + /coding/v1/me (Kimi), and /api/v1/credits +
-// /api/v1/key (OpenRouter) responses are faked.
+// No network is hit: the /api/monitor/usage/quota/limit +
+// /api/biz/subscription/list (z.ai), /coding/v1/usages + /coding/v1/me (Kimi),
+// and /api/v1/credits + /api/v1/key (OpenRouter) responses are faked.
 
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
@@ -228,12 +228,16 @@ const tokenLimit = (pct, resetMsFromNow, type = "TOKENS_LIMIT", unit = 3, number
 	type, unit, number, percentage: pct, nextResetTime: Date.now() + resetMsFromNow,
 });
 const zaiPayload = (limits, level = "pro") => ({ success: true, code: 200, data: { level, limits } });
+// Subscription list: one VALID plan with a generation tag (V2 legacy shape).
+const zaiSubscription = (version = "V2", status = "VALID") => ({ success: true, code: 200, data: [{ status, version }] });
 
-// Fetch router covering all endpoints. counters: { usages, me, zai, credits, key }.
+// Fetch router covering all endpoints. counters: { usages, me, zai, sub, credits, key }.
 const fetchRouter = ({
 	counters,
 	kimi = kimiPayload(),
 	zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)],
+	zaiSubs = zaiSubscription(),
+	subFails = false,
 	meFails = false,
 	credits = { total_credits: 100.5, total_usage: 25.75 },
 	keyInfo = { limit: null, limit_remaining: null, effective_budget: null },
@@ -254,6 +258,12 @@ const fetchRouter = ({
 		if (u.endsWith("/api/monitor/usage/quota/limit")) {
 			if (counters) counters.zai++;
 			return jsonResponse(zaiPayload(zaiLimits));
+		}
+		if (u.endsWith("/api/biz/subscription/list")) {
+			if (counters) counters.sub = (counters.sub ?? 0) + 1;
+			return subFails
+				? { ok: false, status: 500, headers: new Headers(), text: async () => "" }
+				: jsonResponse(zaiSubs);
 		}
 		if (u.endsWith("/api/v1/credits")) {
 			if (counters) counters.credits++;
@@ -352,6 +362,55 @@ await group("zai usage status tolerates a 0% window with no nextResetTime", asyn
 	const last = statuses[statuses.length - 1];
 	ok(last && /0%/.test(last.text), `renders 0% (got ${JSON.stringify(last)})`);
 	ok(last && !/NaN/i.test(last.text || ""), `no NaN in output (got ${JSON.stringify(last)})`);
+});
+
+// ─── 1c. zai plan generation (V1/V2/V3) from subscription/list ───────────────
+await group("zai plan generation tag", async () => {
+	const renderZai = async (routerOpts) => {
+		const { pi, fire } = fakePi();
+		ext(pi);
+		const { ctx, statuses } = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+		globalThis.fetch = fetchRouter(routerOpts);
+		await fire("session_start", {}, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		return statuses[statuses.length - 1];
+	};
+
+	// V3: credit windows + subscription version V3; both endpoints fetched.
+	const qf = { usages: 0, me: 0, zai: 0, sub: 0 };
+	let last = await renderZai({
+		counters: qf,
+		zaiLimits: [tokenLimit(42, 3 * 3600 * 1000, "CREDIT_LIMIT")],
+		zaiSubs: zaiSubscription("V3"),
+	});
+	ok(last && /zai Pro V3/.test(last.text), `renders V3 tag (got ${JSON.stringify(last)})`);
+	ok(qf.zai === 1 && qf.sub === 1, `fetches quota and subscription list (got ${JSON.stringify(qf)})`);
+
+	// Legacy V2 (token windows).
+	last = await renderZai({ zaiSubs: zaiSubscription("V2") });
+	ok(last && /zai Pro V2/.test(last.text), `renders V2 tag on token windows (got ${JSON.stringify(last)})`);
+
+	// Legacy V1.
+	last = await renderZai({ zaiSubs: zaiSubscription("V1") });
+	ok(last && /zai Pro V1/.test(last.text), `renders V1 tag (got ${JSON.stringify(last)})`);
+
+	// Only the VALID subscription's version is used.
+	last = await renderZai({
+		zaiSubs: { success: true, code: 200, data: [
+			{ status: "EXPIRED", version: "V1" },
+			{ status: "VALID", version: "V3" },
+		] },
+	});
+	ok(last && /zai Pro V3/.test(last.text) && !/V1/.test(last.text), `picks valid subscription version (got ${JSON.stringify(last)})`);
+
+	// Subscription failure: usage still renders; V3 is inferred from CREDIT_LIMIT.
+	last = await renderZai({ subFails: true, zaiLimits: [tokenLimit(42, 3 * 3600 * 1000, "CREDIT_LIMIT")] });
+	ok(last && /42%/.test(last.text) && /zai Pro V3/.test(last.text), `subscription failure falls back to V3 from credits (got ${JSON.stringify(last)})`);
+	ok(last && !/HTTP/.test(last.text), `subscription failure shows no error (got ${JSON.stringify(last)})`);
+
+	// Subscription failure on legacy token windows: no guess between V1/V2.
+	last = await renderZai({ subFails: true });
+	ok(last && /42%/.test(last.text) && /zai Pro(?! V)/.test(last.text), `legacy without subscription shows no version (got ${JSON.stringify(last)})`);
 });
 
 // ─── 2. zai refresh on agent_end (debounced), not immediate ──────────────────
