@@ -3,11 +3,11 @@
  *
  * One extension, one status key, one active plan at a time: the footer row
  * shows the plan whose provider matches the active model (currently: z.ai GLM
- * Coding Plan, Kimi Code, Vercel Token Pass). Since activation is keyed on the
- * single active provider (and, for Token Pass, the active model), exactly one
- * adapter renders at any moment. Plans whose provider
- * isn't active — or which have no API key configured — are fully inert:
- * nothing to configure, nothing to disable.
+ * Coding Plan, Kimi Code, OpenRouter, Vercel Token Pass). Since activation is
+ * keyed on the single active provider (and, for Token Pass, the active model),
+ * exactly one adapter renders at any moment. Plans whose provider isn't active
+ * — or which have no API key configured — are fully inert: nothing to
+ * configure, nothing to disable.
  *
  * Provider switches swap the row synchronously: the old plan's stats
  * vanish the moment the model changes, a dim "label …" placeholder covers
@@ -33,6 +33,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { zaiAdapter } from "./src/adapters/zai";
 import { createKimiAdapter } from "./src/adapters/kimi";
 import { vercelAdapter } from "./src/adapters/vercel";
+import { openrouterAdapter } from "./src/adapters/openrouter";
 import { createKimiAuto } from "./src/kimi-auto";
 import type { PlanAdapter } from "./src/types";
 
@@ -66,7 +67,7 @@ export default function (pi: ExtensionAPI) {
 	// the same render.
 	const kimiAuto = createKimiAuto(pi, { renderStatus: (ctx) => render(ctx) });
 
-	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), vercelAdapter];
+	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), openrouterAdapter, vercelAdapter];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
 	const state = new Map<PlanAdapter<any>, AdapterState>(
 		adapters.map((a) => [a, { cached: undefined, lastError: undefined, fetchedAt: undefined, silent: false, loading: false }]),
