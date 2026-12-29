@@ -7,11 +7,11 @@
  *
  *   GET {host}/api/monitor/usage/quota/limit   (Authorization: Bearer <ZAI_API_KEY>)
  *
- * Handles both legacy TOKENS_LIMIT rows (V1/V2) and V3 CREDIT_LIMIT rows
- * (`usage` cap, `currentValue` spent, `remaining` left). V3 also charges MCP
- * tool calls against the shared credit windows; those rows render here, and
- * the optional credit reserve (src/zai-reserve.ts) can stop model usage early
- * to keep credits for the tools.
+ * Handles TOKENS_LIMIT and CREDIT_LIMIT quota rows (`usage` cap, `currentValue`
+ * spent, `remaining` left). Credit-based plans also charge MCP tool calls
+ * against the shared credit windows; those rows render here, and the optional
+ * credit reserve (src/zai-reserve.ts) can stop model usage early to keep credits
+ * for the tools.
  *
  * The monthly MCP-call budget (TIME_LIMIT entries) is deliberately skipped —
  * it's consumed by web_search/web_fetch, independent of the active model and
@@ -69,10 +69,10 @@ export function isPeakHours(now: Date): boolean {
 // Window length is mapped by zaiWindowHours. Verified against the live
 // /api/monitor/usage/quota/limit payload (2026-06-30):
 //   TIME_LIMIT   unit=5 number=1 → 720h ≈ 30d  (monthly MCP-call budget)
-//   TOKENS_LIMIT unit=3 number=5 → 5h         (5-hour prompt quota, V1/V2)
-//   TOKENS_LIMIT unit=6 number=1 → 168h = 7d  (weekly prompt quota, V1/V2)
-// V3 plans report CREDIT_LIMIT rows where `usage` is the window credit cap,
-// `currentValue` the credits spent and `remaining` the credits left.
+//   TOKENS_LIMIT unit=3 number=5 → 5h         (5-hour token quota)
+//   TOKENS_LIMIT unit=6 number=1 → 168h = 7d  (weekly token quota)
+// CREDIT_LIMIT rows carry `usage` as the credit cap, `currentValue` as credits
+// spent and `remaining` as credits left.
 // 4 (day) is inferred, not yet observed.
 export interface ZaiLimit {
 	type: "TIME_LIMIT" | "TOKENS_LIMIT" | "CREDIT_LIMIT" | string;

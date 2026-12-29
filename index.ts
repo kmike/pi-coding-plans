@@ -165,13 +165,17 @@ export default function (pi: ExtensionAPI) {
 				(s): s is AbortSignal => s !== undefined,
 			);
 			const value = await adapter.fetch(ctx, st.cached, AbortSignal.any(signals));
-			// A newer request or session owns the state. In particular, never let
-			// an older, slower response overwrite a newer quota snapshot.
-			if (!isCurrent()) return { status: "stale" };
+			const fetchedAt = Date.now();
+			// A newer request or session owns the cache. Preserve a completed
+			// response for the caller's decision without committing it over newer data.
+			if (!isCurrent()) {
+				return timedOut ? { status: "stale" } : { status: "stale", value, fetchedAt };
+			}
+			if (timedOut) return fail("quota fetch timed out");
 			st.cached = value;
 			st.lastError = undefined;
 			st.loading = false;
-			st.fetchedAt = value ? Date.now() : undefined;
+			st.fetchedAt = value ? fetchedAt : undefined;
 			st.silent = !value; // resolved "nothing to show" (no API key)
 			try {
 				render(ctx);
@@ -190,6 +194,9 @@ export default function (pi: ExtensionAPI) {
 			return fail(e?.message ? String(e.message).slice(0, 60) : "error");
 		} finally {
 			if (timeout) clearTimeout(timeout);
+			// adapter.fetch() can settle before all of its child requests. Cancel
+			// anything left rather than clearing the only remaining timeout.
+			timeoutCtrl.abort();
 		}
 	}
 

@@ -37,8 +37,12 @@ export interface PlanAdapter<C> {
 	parts(ctx: any, cached: C): string[];
 }
 
-/** Result of one quota refresh. `stale` means a newer request or session owns the state. */
+/**
+ * Result of one quota refresh. A stale result can carry a completed response
+ * that was not committed because a newer request owns the cache.
+ */
 export type RefreshResult<C> =
 	| { status: "ok"; value: C | undefined }
 	| { status: "error"; error: string }
-	| { status: "stale" | "inactive" | "aborted" };
+	| { status: "stale"; value?: C | undefined; fetchedAt?: number }
+	| { status: "inactive" | "aborted" };

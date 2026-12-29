@@ -231,7 +231,11 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 		const limits = quota.limits ?? [];
 		const weekly = limits.filter(isWeeklyCreditRow);
 		if (weekly.length === 0) {
-			// Only a recognizable legacy token response is known not to need a reserve.
+			// A known credit plan must not fall back to a token-only response.
+			if (quota.version?.trim().toUpperCase() === "V3") {
+				return { kind: "unknown", reason: "V3 weekly credit window unavailable" };
+			}
+			// Without a credit row, only a recognizable token response is allowlisted.
 			const legacy = limits.some((l) => String(l.type ?? "").toUpperCase().includes("TOKEN"));
 			return legacy ? { kind: "allow" } : { kind: "unknown", reason: "no weekly credit window" };
 		}
@@ -266,6 +270,12 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 			const latestFetchedAt = deps.getFetchedAt();
 			if (latest && latestFetchedAt !== undefined && latestFetchedAt >= startedAt) {
 				return quotaDecision(latest);
+			}
+			// Our completed response may have been superseded before it could be
+			// committed. If no newer snapshot has landed, it is still the best
+			// available decision input; supersession alone is not quota failure.
+			if (result.status === "stale" && result.fetchedAt !== undefined) {
+				return quotaDecision(result.value);
 			}
 			return { kind: "unknown", reason: `quota refresh ${result.status}` };
 		} catch (e: any) {

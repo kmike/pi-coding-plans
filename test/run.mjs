@@ -1897,6 +1897,53 @@ await group("zai credit reserve unavailable quota policy", async () => {
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
 	ok(r.aborts() === 0, "successful legacy token plan is not reserve-limited");
 
+	// A known V3 plan must not treat a token-only response as legacy.
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 500, mode: "hard" }) + "\n");
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	globalThis.fetch = fetchRouter({ zaiLimits: [tokenLimit(42, 3 * 3600 * 1000)], zaiSubs: zaiSubscription("V3") });
+	await inst.fire("session_start", {}, r.ctx);
+	await new Promise((res) => setTimeout(res, 20));
+	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
+	ok(r.aborts() === 1, "known V3 with token-only quota fails closed");
+	ok(r.notifications.some((n) => /V3 weekly credit window unavailable/.test(n.message)), "known V3 contradiction is explicit");
+
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 500, mode: "soft" }) + "\n");
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	globalThis.fetch = fetchRouter({ zaiLimits: [tokenLimit(42, 3 * 3600 * 1000)], zaiSubs: zaiSubscription("V3") });
+	await inst.fire("session_start", {}, r.ctx);
+	await new Promise((res) => setTimeout(res, 20));
+	results = await inst.fireRet("input", inputEvent, r.ctx);
+	ok(!results.some((x) => x?.action === "handled"), "soft known-V3 contradiction warns and allows");
+	ok(r.notifications.some((n) => /V3 weekly credit window unavailable/.test(n.message) && /Soft stop allowed/.test(n.message)), "soft known-V3 contradiction warns explicitly");
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 500, mode: "hard" }) + "\n");
+
+	// A quota rejection must cancel a still-pending subscription lookup.
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	let subscriptionAborted = false;
+	globalThis.fetch = async (url, options) => {
+		if (String(url).endsWith("/api/monitor/usage/quota/limit")) throw new Error("network down");
+		return new Promise((_, reject) => {
+			const signal = options?.signal;
+			const onAbort = () => {
+				subscriptionAborted = true;
+				const e = new Error("aborted");
+				e.name = "AbortError";
+				reject(e);
+			};
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
+		});
+	};
+	await inst.fire("session_start", {}, r.ctx);
+	await new Promise((res) => setTimeout(res, 20));
+	ok(subscriptionAborted, "quota rejection aborts the pending subscription request");
+
 	// Missing/malformed credit data is unknown, not evidence of a legacy plan.
 	inst = fakePi();
 	ext(inst.pi);
@@ -1959,6 +2006,24 @@ await group("zai credit reserve unavailable quota policy", async () => {
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
 	ok(r.aborts() === 1, "hard quota timeout aborts");
 	ok(r.notifications.some((n) => /quota fetch timed out/.test(n.message) && /Hard stop aborted/.test(n.message)), `hard timeout is explicit (got ${JSON.stringify(r.notifications)})`);
+
+	// A response that arrives after the deadline must not be committed, even if
+	// the fetch implementation ignores its abort signal.
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	globalThis.fetch = async (url) => {
+		await new Promise((res) => setTimeout(res, 250));
+		return String(url).endsWith("/api/monitor/usage/quota/limit")
+			? jsonResponse(zaiPayload([tokenLimit(42, 3 * 3600 * 1000)]))
+			: jsonResponse(zaiSubscription("V2"));
+	};
+	await inst.fire("session_start", {}, r.ctx);
+	await new Promise((res) => setTimeout(res, 300));
+	const late = r.statuses[r.statuses.length - 1];
+	ok(late && /quota fetch timed out/.test(late.text), `late response is rejected after timeout (got ${JSON.stringify(late)})`);
+	ok(late && !/42%/.test(late.text), `late quota is not rendered as fresh data (got ${JSON.stringify(late)})`);
+	await inst.fire("session_shutdown", {}, r.ctx);
 	rmSync(zaiStateFile, { force: true });
 });
 
@@ -1994,6 +2059,37 @@ await group("zai credit reserve refresh ordering and gate revalidation", async (
 	await settle();
 	const last = r.statuses[r.statuses.length - 1];
 	ok(last && /<warning>reserve 500<\/>/.test(last.text), `older response cannot overwrite newer quota (got ${JSON.stringify(last)})`);
+
+	// Reverse ordering: a background request starts after the gate but is still
+	// pending when the gate's valid above-floor response arrives. Supersession
+	// must not turn that response into an unknown-quota abort.
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 500, mode: "hard" }) + "\n");
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(5000), weekly(600)], zaiSubs: zaiSubscription("V3") });
+	await inst.fire("session_start", {}, r.ctx);
+	await settle();
+	const reversePending = [];
+	globalThis.fetch = async (url) => {
+		if (String(url).endsWith("/api/monitor/usage/quota/limit")) {
+			return new Promise((resolve) => reversePending.push(resolve));
+		}
+		return jsonResponse(zaiSubscription("V3"));
+	};
+	const reverseGate = inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
+	await settle();
+	ok(reversePending.length === 1, "reverse gate request is pending");
+	await inst.fire("agent_end", {}, r.ctx);
+	await settle();
+	ok(reversePending.length === 2, `newer background request is pending (got ${reversePending.length})`);
+	reversePending[0](jsonResponse(zaiPayload([five(5000), weekly(600)])));
+	await reverseGate;
+	ok(r.aborts() === 0, "newer pending background request does not spuriously abort a valid gate");
+	reversePending[1](jsonResponse(zaiPayload([five(5000), weekly(400)])));
+	await settle();
+	const reverseLast = r.statuses[r.statuses.length - 1];
+	ok(reverseLast && /<warning>reserve 500<\/>/.test(reverseLast.text), `newer background response still owns the cache (got ${JSON.stringify(reverseLast)})`);
 
 	// Switch hard → soft while the hard gate's fetch is pending. The old gate
 	// must revalidate the mode and leave the current run alone.
