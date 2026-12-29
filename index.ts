@@ -5,9 +5,8 @@
  * shows the plan whose provider matches the active model (currently: z.ai GLM
  * Coding Plan, Kimi Code, OpenCode Go, OpenRouter, Vercel Token Pass). Since
  * activation is keyed on the single active provider (and, for Token Pass, the
- * active model), exactly one adapter renders at any moment. Plans whose provider isn't active
- * — or which have no API key configured — are fully inert: nothing to
- * configure, nothing to disable.
+ * active model), exactly one adapter renders at any moment. Plans whose provider
+ * isn't active — or which have no API key configured — render nothing.
  *
  * Provider switches swap the row synchronously: the old plan's stats
  * vanish the moment the model changes, a dim "label …" placeholder covers
@@ -27,22 +26,30 @@
  * Kimi auto model switching (k3-256k ↔ k3) — escalate to 1M instead of
  * compacting, downgrade fresh sessions back to 256K, /kimi-auto toggle — is
  * a self-contained feature module: see src/kimi-auto.ts.
+ *
+ * z.ai credit reserve — soft/hard-stop z.ai model usage below a weekly credit
+ * floor without gating MCP tool calls — is another self-contained module:
+ * see src/zai-reserve.ts.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { zaiAdapter } from "./src/adapters/zai";
+import { createZaiAdapter } from "./src/adapters/zai";
 import { createKimiAdapter } from "./src/adapters/kimi";
 import { opencodeGoAdapter } from "./src/adapters/opencode-go";
 import { vercelAdapter } from "./src/adapters/vercel";
 import { openrouterAdapter } from "./src/adapters/openrouter";
 import { createKimiAuto } from "./src/kimi-auto";
-import type { PlanAdapter } from "./src/types";
+import { createZaiReserve } from "./src/zai-reserve";
+import type { PlanAdapter, RefreshResult } from "./src/types";
 
 const STATUS_KEY = "coding-plans";
 const POLL_MS = 60_000;
 // Test hook: a short debounce makes the agent_end→refresh path testable
 // without waiting 3s. No effect in normal use.
 const AGENT_END_DEBOUNCE_MS = Number(process.env.PI_CODING_PLANS_DEBOUNCE_MS) || 3000;
+// Quota gates await this fetch, so a stalled monitor endpoint must not stall a
+// prompt or agent run indefinitely. Test hook; no effect in normal use.
+const QUOTA_FETCH_TIMEOUT_MS = Number(process.env.PI_CODING_PLANS_FETCH_TIMEOUT_MS) || 5000;
 
 /**
  * Per-plan lifecycle state. Caches survive deactivation (provider switch,
@@ -58,6 +65,8 @@ interface AdapterState {
 	silent: boolean;
 	/** First fetch in flight — statusText shows a dim "label …" placeholder. */
 	loading: boolean;
+	/** Latest refresh request; only this request may commit its response. */
+	refreshSeq: number;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -68,10 +77,16 @@ export default function (pi: ExtensionAPI) {
 	// the same render.
 	const kimiAuto = createKimiAuto(pi, { renderStatus: (ctx) => render(ctx) });
 
+	// z.ai credit reserve owns the /zai-reserve setting and its soft/hard-stop
+	// gates; the adapter reads weeklyCredits() for the footer tag. Its deps are
+	// wired after the core lifecycle handlers below so provider reconciliation
+	// keeps its original synchronous event ordering.
+	let zaiReserve: ReturnType<typeof createZaiReserve>;
+	const zaiAdapter = createZaiAdapter(() => zaiReserve.weeklyCredits());
 	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), opencodeGoAdapter, openrouterAdapter, vercelAdapter];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
 	const state = new Map<PlanAdapter<any>, AdapterState>(
-		adapters.map((a) => [a, { cached: undefined, lastError: undefined, fetchedAt: undefined, silent: false, loading: false }]),
+		adapters.map((a) => [a, { cached: undefined, lastError: undefined, fetchedAt: undefined, silent: false, loading: false, refreshSeq: 0 }]),
 	);
 
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -83,8 +98,9 @@ export default function (pi: ExtensionAPI) {
 	// tears down this session while a refresh is mid-fetch, the captured ctx
 	// goes stale and ctx.ui throws. (Re)binding bumps gen and starts a fresh
 	// AbortController; stop() bumps gen and aborts. refresh() captures the
-	// generation before awaiting and bails (without touching ctx) if it
-	// changed — so a resolving fetch from a dead session never reaches render().
+	// generation and request sequence before awaiting and bails (without touching
+	// ctx) if either changed — so a resolving fetch from a dead session or an
+	// older request never reaches render() or overwrites newer quota.
 	let gen = 0;
 	let abortCtrl: AbortController | undefined;
 
@@ -117,47 +133,82 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setStatus(STATUS_KEY, statusText(ctx));
 	}
 
-	async function refresh(ctx: any) {
+	async function refresh(ctx: any): Promise<RefreshResult<any>> {
 		const adapter = currentAdapter;
-		if (!adapter) return;
+		if (!adapter) return { status: "inactive" };
 		const st = state.get(adapter)!;
 		const myGen = gen;
+		const seq = ++st.refreshSeq;
+		const timeoutCtrl = new AbortController();
+		let runSignal: AbortSignal | undefined;
+		let timedOut = false;
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+		const isCurrent = () => myGen === gen && seq === st.refreshSeq;
+		const fail = (message: string): RefreshResult<any> => {
+			st.lastError = message;
+			st.loading = false;
+			try {
+				render(ctx);
+			} catch {
+				haltPolling();
+				return { status: "stale" };
+			}
+			return { status: "error", error: message };
+		};
 		try {
-			st.cached = await adapter.fetch(ctx, st.cached, abortCtrl?.signal);
+			runSignal = ctx?.signal;
+			timeout = setTimeout(() => {
+				timedOut = true;
+				timeoutCtrl.abort();
+			}, QUOTA_FETCH_TIMEOUT_MS);
+			const signals = [abortCtrl?.signal, runSignal, timeoutCtrl.signal].filter(
+				(s): s is AbortSignal => s !== undefined,
+			);
+			const value = await adapter.fetch(ctx, st.cached, AbortSignal.any(signals));
+			const fetchedAt = Date.now();
+			// A newer request or session owns the cache. Preserve a completed
+			// response for the caller's decision without committing it over newer data.
+			if (!isCurrent()) {
+				return timedOut ? { status: "stale" } : { status: "stale", value, fetchedAt };
+			}
+			if (timedOut) return fail("quota fetch timed out");
+			st.cached = value;
 			st.lastError = undefined;
 			st.loading = false;
-			if (st.cached) { st.fetchedAt = Date.now(); st.silent = false; }
-			else st.silent = true; // resolved "nothing to show" (no API key)
+			st.fetchedAt = value ? fetchedAt : undefined;
+			st.silent = !value; // resolved "nothing to show" (no API key)
+			try {
+				render(ctx);
+			} catch {
+				haltPolling();
+				return { status: "stale" };
+			}
+			return { status: "ok", value };
 		} catch (e: any) {
-			// Aborted by stop()/rebind — session is gone, ctx is stale. Don't record or render.
-			if (e?.name === "AbortError") return;
-			st.lastError = e?.message ? String(e.message).slice(0, 60) : "error";
-			st.loading = false;
+			if (!isCurrent()) return { status: "stale" };
+			if (timedOut) return fail("quota fetch timed out");
+			// Aborted by stop()/rebind or by the active run (Esc). Don't record or render.
+			if (e?.name === "AbortError" || abortCtrl?.signal.aborted || runSignal?.aborted) {
+				return { status: "aborted" };
+			}
+			return fail(e?.message ? String(e.message).slice(0, 60) : "error");
+		} finally {
+			if (timeout) clearTimeout(timeout);
+			// adapter.fetch() can settle before all of its child requests. Cancel
+			// anything left rather than clearing the only remaining timeout.
+			timeoutCtrl.abort();
 		}
-		// Session was replaced/reloaded/stopped while we were awaiting. The
-		// captured ctx is now stale; touching ctx.ui would throw.
-		if (myGen !== gen) return;
-		try {
-			render(ctx);
-		} catch {
-			// The ctx went stale without stop() running first — e.g. the session
-			// runner was disposed via a path that didn't fire session_shutdown, or
-			// a repeated session_start/model_select left our interval/debounce
-			// bound to the old ctx. The gen guard above can't see this (gen never
-			// bumped), so the render hits ctx.ui/ctx.model and throws via pi's
-			// assertActive. Halt our own polling so we don't keep throwing into a
-			// dead session (each toss would be an unhandled rejection crashing
-			// the host); the next session_start/model_select rebinds us with a
-			// fresh ctx. Mirrors stop()'s own defensive ctx.ui try/catch, minus
-			// the setStatus call (which would itself throw on a stale ctx).
-			if (timer) { clearInterval(timer); timer = undefined; }
-			if (debounce) { clearTimeout(debounce); debounce = undefined; }
-			abortCtrl?.abort();
-			abortCtrl = undefined;
-			gen++; // invalidate any other in-flight refresh on this closure
-			currentAdapter = undefined;
-			boundCtx = undefined;
-		}
+	}
+
+	/** Halt polling when a render proves the captured ctx is stale. */
+	function haltPolling() {
+		if (timer) { clearInterval(timer); timer = undefined; }
+		if (debounce) { clearTimeout(debounce); debounce = undefined; }
+		gen++; // invalidate every in-flight refresh on this closure
+		abortCtrl?.abort();
+		abortCtrl = undefined;
+		currentAdapter = undefined;
+		boundCtx = undefined;
 	}
 
 	/** The adapter whose plan covers the active model, or undefined. */
@@ -241,4 +292,12 @@ export default function (pi: ExtensionAPI) {
 		debounce = setTimeout(() => refresh(ctx), AGENT_END_DEBOUNCE_MS); // quota updates server-side with a small delay
 	});
 	pi.on("session_shutdown", (_e, ctx) => stop(ctx));
+
+	zaiReserve = createZaiReserve(pi, {
+		getQuota: () => state.get(zaiAdapter)?.cached,
+		getFetchedAt: () => state.get(zaiAdapter)?.fetchedAt,
+		getGeneration: () => gen,
+		refreshQuota: (ctx) => refresh(ctx),
+		renderStatus: (ctx) => render(ctx),
+	});
 }

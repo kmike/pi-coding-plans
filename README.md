@@ -37,6 +37,46 @@ Kimi's k3 and k3-256k are the same model with different context windows (1M vs 2
 
 Toggle with `/kimi-auto [on|off]`; the dim `auto` tag in the footer shows the current state.
 
+## z.ai credit reserve
+
+On V3 plans, model usage and MCP tools (web search, web fetch, zread) share the
+same credit pool — an MCP call costs 1.2 credits at the current multipliers.
+`/zai-reserve` keeps a floor in the **weekly** credits for the tools (the
+5-hour window resets too often to reserve against):
+
+- **soft stop** — a new prompt on the z.ai model is refused at or below the
+  floor. The prompt is not sent; re-send it after switching model or lowering
+  the reserve. The current run and direct requests such as compaction continue.
+  If quota cannot be fetched, soft mode warns and allows the prompt.
+- **hard stop** — the same prompt check, plus a fresh quota check before every
+  provider request, including compaction and summaries. After a turn it waits
+  up to about three seconds for usage to propagate, then fetches with a
+  five-second timeout. It refuses new prompts and aborts before the next
+  request on a hit **or when quota cannot be verified**. An already-streaming response is not interrupted
+  by this check. In the interactive UI, queued messages return to the editor,
+  as with Escape.
+
+```
+/zai-reserve              show the current setting and usage help
+/zai-reserve 500          set a weekly floor of 500 credits (keeps the mode)
+/zai-reserve 500 hard     set the floor and use hard stop
+/zai-reserve hard         switch to hard stop, keep the floor
+/zai-reserve soft         switch to soft stop, keep the floor
+/zai-reserve off          disable the reserve
+```
+
+Soft stop is the default; setting `/zai-reserve 500` on its own keeps the
+current mode. Credits must be a positive whole number; use `off`, not `0`, to
+disable. The command is available without an API key, so it can be configured
+before login. The dim `reserve N` footer tag turns warning-colored on a hit.
+
+The reserve does not block the web tools themselves, but they still need
+available 5-hour credits and any tool-specific allowance. Switch to another
+model to keep coding while z.ai prompts are stopped. A successful legacy
+`TOKENS_LIMIT` response is not reserve-limited. Quota is account-wide and
+updated asynchronously, so even hard mode is a safeguard, not a transactional
+guarantee.
+
 ## Install
 
 ```bash

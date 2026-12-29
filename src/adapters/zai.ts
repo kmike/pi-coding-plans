@@ -1,11 +1,17 @@
 /**
- * z.ai GLM Coding Plan adapter — token-quota usage (the 5h/7d prompt windows)
+ * z.ai GLM Coding Plan adapter — quota usage (the 5h/7d prompt windows)
  * for the z.ai (global) provider.
  *
  * Data comes from z.ai's monitor endpoint (captured from a browser HAR of the
  * z.ai dashboard):
  *
  *   GET {host}/api/monitor/usage/quota/limit   (Authorization: Bearer <ZAI_API_KEY>)
+ *
+ * Handles TOKENS_LIMIT and CREDIT_LIMIT quota rows (`usage` cap, `currentValue`
+ * spent, `remaining` left). Credit-based plans also charge MCP tool calls
+ * against the shared credit windows; those rows render here, and the optional
+ * credit reserve (src/zai-reserve.ts) can stop model usage early to keep credits
+ * for the tools.
  *
  * The monthly MCP-call budget (TIME_LIMIT entries) is deliberately skipped —
  * it's consumed by web_search/web_fetch, independent of the active model and
@@ -26,6 +32,7 @@
 
 import { windowPart } from "../format";
 import type { PlanAdapter } from "../types";
+import { isWeeklyCreditLimit, reserveHit, zaiWindowHours } from "../zai-reserve";
 
 // --- GLM Coding Plan peak hours (plan-agnostic window indicator) -------------
 // During Mon–Fri 14:00–18:00 Singapore Standard Time (UTC+8) GLM Coding Plan
@@ -57,27 +64,23 @@ export function isPeakHours(now: Date): boolean {
 	return utcH >= PEAK_START_UTC_H && utcH < PEAK_END_UTC_H;
 }
 
-// --- quota window lengths ----------------------------------------------------
+// --- quota rows --------------------------------------------------------------
 // Each limits[] entry carries `unit` (an enum) and `number` (the multiplier).
-// Window length = number × UNIT_HOURS[unit]. Verified against the live
+// Window length is mapped by zaiWindowHours. Verified against the live
 // /api/monitor/usage/quota/limit payload (2026-06-30):
 //   TIME_LIMIT   unit=5 number=1 → 720h ≈ 30d  (monthly MCP-call budget)
-//   TOKENS_LIMIT unit=3 number=5 → 5h         (5-hour prompt quota)
-//   TOKENS_LIMIT unit=6 number=1 → 168h = 7d  (weekly prompt quota)
+//   TOKENS_LIMIT unit=3 number=5 → 5h         (5-hour token quota)
+//   TOKENS_LIMIT unit=6 number=1 → 168h = 7d  (weekly token quota)
+// CREDIT_LIMIT rows carry `usage` as the credit cap, `currentValue` as credits
+// spent and `remaining` as credits left.
 // 4 (day) is inferred, not yet observed.
-const UNIT_HOURS: Record<number, number> = {
-	3: 1, // hour
-	4: 24, // day (inferred)
-	6: 168, // week
-	5: 720, // month (~30d)
-};
-
-interface ZaiLimit {
-	type: "TIME_LIMIT" | "TOKENS_LIMIT" | string;
+export interface ZaiLimit {
+	type: "TIME_LIMIT" | "TOKENS_LIMIT" | "CREDIT_LIMIT" | string;
 	unit: number;
 	number: number;
-	usage?: number; // TIME_LIMIT: quota size
-	currentValue?: number; // TIME_LIMIT: used so far
+	usage?: number; // quota size (credits on V3, calls on TIME_LIMIT)
+	currentValue?: number; // used so far
+	remaining?: number; // credits left (V3 CREDIT_LIMIT)
 	percentage: number;
 	nextResetTime: number; // epoch ms
 }
@@ -144,62 +147,76 @@ async function fetchSubscriptionVersion(host: string, key: string, signal?: Abor
 	return selectSubscriptionVersion(subs);
 }
 
-export const zaiAdapter: PlanAdapter<ZaiQuota> = {
-	provider: "zai",
-	label: "zai",
+/**
+ * @param getWeeklyCredits current weekly credit reserve floor (0 = off); read
+ *   at render time so a /zai-reserve change repaints the tag immediately.
+ */
+export function createZaiAdapter(getWeeklyCredits: () => number = () => 0): PlanAdapter<ZaiQuota> {
+	return {
+		provider: "zai",
+		label: "zai",
 
-	async fetch(ctx: any, cached: ZaiQuota | undefined, signal?: AbortSignal): Promise<ZaiQuota | undefined> {
-		const key = await ctx.modelRegistry.getApiKeyForProvider("zai");
-		if (!key) return undefined;
-		const host = hostFor(ctx.model);
-		const headers = { Authorization: `Bearer ${key}`, Accept: "application/json" };
-		// Quota always refreshes. The slow-changing subscription lookup is reused
-		// for five minutes after any successful response (even one with no tag).
-		// Failures are not cached and omit the tag rather than guessing it from
-		// quota window types; they must not take down the quota row.
-		const versionCheckedAt = cached?.versionCheckedAt;
-		const versionLookup = versionCheckedAt !== undefined && Date.now() - versionCheckedAt < VERSION_TTL_MS
-			? Promise.resolve({ version: cached?.version, checkedAt: versionCheckedAt })
-			: fetchSubscriptionVersion(host, key, signal)
-				.then((version) => ({ version, checkedAt: Date.now() }))
-				.catch(() => undefined);
-		const [res, lookup] = await Promise.all([
-			fetch(`${host}/api/monitor/usage/quota/limit`, { headers, signal }),
-			versionLookup,
-		]);
-		if (!res.ok) throw new Error(`HTTP ${res.status}`);
-		const json: any = await res.json();
-		if (!json?.success && json?.code !== 200) throw new Error(json?.msg || "request failed");
-		const limits: ZaiLimit[] = json.data?.limits ?? [];
-		return {
-			limits,
-			level: json.data?.level ?? "",
-			version: lookup?.version,
-			versionCheckedAt: lookup?.checkedAt,
-		};
-	},
+		async fetch(ctx: any, cached: ZaiQuota | undefined, signal?: AbortSignal): Promise<ZaiQuota | undefined> {
+			const key = await ctx.modelRegistry.getApiKeyForProvider("zai");
+			if (!key) return undefined;
+			const host = hostFor(ctx.model);
+			const headers = { Authorization: `Bearer ${key}`, Accept: "application/json" };
+			// Quota always refreshes. The slow-changing subscription lookup is reused
+			// for five minutes after any successful response (even one with no tag).
+			// Failures are not cached and omit the tag rather than guessing it from
+			// quota window types; they must not take down the quota row.
+			const versionCheckedAt = cached?.versionCheckedAt;
+			const versionLookup = versionCheckedAt !== undefined && Date.now() - versionCheckedAt < VERSION_TTL_MS
+				? Promise.resolve({ version: cached?.version, checkedAt: versionCheckedAt })
+				: fetchSubscriptionVersion(host, key, signal)
+					.then((version) => ({ version, checkedAt: Date.now() }))
+					.catch(() => undefined);
+			const [res, lookup] = await Promise.all([
+				fetch(`${host}/api/monitor/usage/quota/limit`, { headers, signal }),
+				versionLookup,
+			]);
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const json: any = await res.json();
+			if (!json?.success && json?.code !== 200) throw new Error(json?.msg || "request failed");
+			const limits: ZaiLimit[] = json.data?.limits ?? [];
+			return {
+				limits,
+				level: json.data?.level ?? "",
+				version: lookup?.version,
+				versionCheckedAt: lookup?.checkedAt,
+			};
+		},
 
-	parts(ctx: any, cached: ZaiQuota): string[] {
-		const theme = ctx.ui.theme;
-		const parts = [
-			theme.fg("dim", `zai${cached.level ? ` ${cap(cached.level)}` : ""}${cached.version ? ` ${cached.version}` : ""}`),
-		];
-		// Plan-agnostic peak-window indicator (see isPeakHours). Warning-colored,
-		// not dim like kimi's peak tag: z.ai's peak window genuinely burns quota
-		// faster (Legacy V2: 3× on advanced models; new plan: 1× vs 0.5× off-peak),
-		// unlike kimi's which is only a 429-overload hint with no quota effect. No
-		// rate number — the multiplier is plan-dependent and not API-exposed.
-		if (isPeakHours(new Date())) parts.push(theme.fg("warning", "peak"));
-		for (const l of cached.limits) {
-			// The TIME_LIMIT entry is the monthly MCP-call budget — a separate
-			// budget from these token windows, shown by the zai-web extension
-			// (it's consumed by web_search/web_fetch and other z.ai MCP clients,
-			// not by model tokens, and is independent of the active model).
-			if (l.type === "TIME_LIMIT") continue;
-			const pct = Math.round(l.percentage ?? 0);
-			const wH = (UNIT_HOURS[l.unit] ?? 0) * (l.number || 1);
-			parts.push(windowPart(theme, pct, wH, l.nextResetTime - Date.now()));
-		}
-		return parts;
-	},
-};
+		parts(ctx: any, cached: ZaiQuota): string[] {
+			const theme = ctx.ui.theme;
+			const parts = [
+				theme.fg("dim", `zai${cached.level ? ` ${cap(cached.level)}` : ""}${cached.version ? ` ${cached.version}` : ""}`),
+			];
+			// Plan-agnostic peak-window indicator (see isPeakHours). Warning-colored,
+			// not dim like kimi's peak tag: z.ai's peak window genuinely burns quota
+			// faster (Legacy V2: 3× on advanced models; new plan: 1× vs 0.5× off-peak),
+			// unlike kimi's which is only a 429-overload hint with no quota effect. No
+			// rate number — the multiplier is plan-dependent and not API-exposed.
+			if (isPeakHours(new Date())) parts.push(theme.fg("warning", "peak"));
+			const reserve = getWeeklyCredits();
+			if (reserve > 0 && cached.limits.some(isWeeklyCreditLimit)) {
+				const hit = reserveHit(cached, reserve);
+				parts.push(theme.fg(hit ? "warning" : "dim", `reserve ${Math.round(reserve)}`));
+			}
+			for (const l of cached.limits) {
+				// The TIME_LIMIT entry is the monthly MCP-call budget — a separate
+				// budget from these token windows, shown by the zai-web extension
+				// (it's consumed by web_search/web_fetch and other z.ai MCP clients,
+				// not by model tokens, and is independent of the active model).
+				if (l.type === "TIME_LIMIT") continue;
+				const pct = Math.round(l.percentage ?? 0);
+				const wH = zaiWindowHours(l);
+				parts.push(windowPart(theme, pct, wH, l.nextResetTime - Date.now()));
+			}
+			return parts;
+		},
+	};
+}
+
+/** Default adapter with no reserve (kept for importers outside index.ts). */
+export const zaiAdapter = createZaiAdapter();
