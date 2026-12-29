@@ -3,10 +3,11 @@
  *
  * One extension, one status key, one active plan at a time: the footer row
  * shows the plan whose provider matches the active model (currently: z.ai GLM
- * Coding Plan, Kimi Code, OpenCode Go, OpenRouter). Since activation is keyed
- * on the single active provider, exactly one adapter renders at any moment.
- * Plans whose provider isn't active — or which have no API key configured —
- * are fully inert: nothing to configure, nothing to disable.
+ * Coding Plan, Kimi Code, OpenCode Go, OpenRouter, Vercel Token Pass). Since
+ * activation is keyed on the single active provider (and, for Token Pass, the
+ * active model), exactly one adapter renders at any moment. Plans whose provider isn't active
+ * — or which have no API key configured — are fully inert: nothing to
+ * configure, nothing to disable.
  *
  * Provider switches swap the row synchronously: the old plan's stats
  * vanish the moment the model changes, a dim "label …" placeholder covers
@@ -32,6 +33,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { zaiAdapter } from "./src/adapters/zai";
 import { createKimiAdapter } from "./src/adapters/kimi";
 import { opencodeGoAdapter } from "./src/adapters/opencode-go";
+import { vercelAdapter } from "./src/adapters/vercel";
 import { openrouterAdapter } from "./src/adapters/openrouter";
 import { createKimiAuto } from "./src/kimi-auto";
 import type { PlanAdapter } from "./src/types";
@@ -66,7 +68,7 @@ export default function (pi: ExtensionAPI) {
 	// the same render.
 	const kimiAuto = createKimiAuto(pi, { renderStatus: (ctx) => render(ctx) });
 
-	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), opencodeGoAdapter, openrouterAdapter];
+	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), opencodeGoAdapter, openrouterAdapter, vercelAdapter];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
 	const state = new Map<PlanAdapter<any>, AdapterState>(
 		adapters.map((a) => [a, { cached: undefined, lastError: undefined, fetchedAt: undefined, silent: false, loading: false }]),
@@ -74,7 +76,7 @@ export default function (pi: ExtensionAPI) {
 
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let debounce: ReturnType<typeof setTimeout> | undefined;
-	let currentProvider: string | undefined;
+	let currentAdapter: PlanAdapter<any> | undefined;
 	let boundCtx: any;
 	// Generation + abort guard against the stale-ctx crash: refresh() is async
 	// and touches ctx *after* an await. If /reload, /resume, /new, or /fork
@@ -88,7 +90,7 @@ export default function (pi: ExtensionAPI) {
 
 	/** Build the status string, or undefined to leave the line empty. */
 	function statusText(ctx: any): string | undefined {
-		const adapter = currentProvider ? byProvider.get(currentProvider) : undefined;
+		const adapter = currentAdapter;
 		if (!adapter) return undefined;
 		const st = state.get(adapter)!;
 		const theme = ctx.ui.theme;
@@ -116,7 +118,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function refresh(ctx: any) {
-		const adapter = currentProvider ? byProvider.get(currentProvider) : undefined;
+		const adapter = currentAdapter;
 		if (!adapter) return;
 		const st = state.get(adapter)!;
 		const myGen = gen;
@@ -153,18 +155,26 @@ export default function (pi: ExtensionAPI) {
 			abortCtrl?.abort();
 			abortCtrl = undefined;
 			gen++; // invalidate any other in-flight refresh on this closure
-			currentProvider = undefined;
+			currentAdapter = undefined;
 			boundCtx = undefined;
 		}
 	}
 
+	/** The adapter whose plan covers the active model, or undefined. */
+	function activeAdapter(ctx: any): PlanAdapter<any> | undefined {
+		const adapter = byProvider.get(ctx.model?.provider);
+		if (!adapter) return undefined;
+		if (adapter.matches && !adapter.matches(ctx)) return undefined;
+		return adapter;
+	}
+
 	function reconcile(ctx: any) {
-		const p = ctx.model?.provider;
-		if (!p || !byProvider.has(p)) {
+		const adapter = activeAdapter(ctx);
+		if (!adapter) {
 			stop(ctx);
 			return;
 		}
-		if (p !== currentProvider || ctx !== boundCtx) {
+		if (adapter !== currentAdapter || ctx !== boundCtx) {
 			// (Re)bind: fresh generation, abort in-flight fetches, refresh now,
 			// new interval. The ctx !== boundCtx check covers a repeated
 			// session_start/model_select that arrives without an intervening
@@ -175,14 +185,14 @@ export default function (pi: ExtensionAPI) {
 			if (debounce) { clearTimeout(debounce); debounce = undefined; }
 			gen++; // new generation owns this session; invalidates stray refreshes
 			abortCtrl = new AbortController();
-			currentProvider = p;
+			currentAdapter = adapter;
 			boundCtx = ctx;
 			// Repaint synchronously on the switch itself, so the previous
 			// provider's row can't linger while the new plan's fetch is in
 			// flight: renders the new plan's cached row if it has one, a dim
 			// "label …" placeholder while its first fetch runs, or nothing for
 			// a plan that already resolved to nothing (no API key).
-			const st = state.get(byProvider.get(p)!)!;
+			const st = state.get(adapter)!;
 			st.loading = !st.cached && !st.lastError && !st.silent;
 			render(ctx);
 			// Refetch only with nothing to show or a cache older than the poll
@@ -210,7 +220,7 @@ export default function (pi: ExtensionAPI) {
 			clearTimeout(debounce);
 			debounce = undefined;
 		}
-		currentProvider = undefined;
+		currentAdapter = undefined;
 		boundCtx = undefined;
 		// Caches are kept: quota data is account-level and freshness is
 		// time-based, so a plan deactivated moments ago — by a provider switch
@@ -226,7 +236,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => reconcile(ctx));
 	pi.on("model_select", (_e, ctx) => reconcile(ctx));
 	pi.on("agent_end", (_e, ctx) => {
-		if (!currentProvider) return;
+		if (!currentAdapter) return;
 		if (debounce) clearTimeout(debounce);
 		debounce = setTimeout(() => refresh(ctx), AGENT_END_DEBOUNCE_MS); // quota updates server-side with a small delay
 	});
