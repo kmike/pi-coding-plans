@@ -1130,7 +1130,15 @@ await group("/zai-reserve command + footer tag", async () => {
 	await new Promise((res) => setTimeout(res, 20));
 	ok(inst.commands.has("zai-reserve"), "zai key present: /zai-reserve registered");
 	await inst.commands.get("zai-reserve").handler("", ctx);
-	ok(r.notifications.some((n) => /credit reserve: off/.test(n.message)), `bare shows off (got ${JSON.stringify(r.notifications)})`);
+	const bare = r.notifications.find((n) => /credit reserve: off/.test(n.message));
+	ok(!!bare, `bare shows off (got ${JSON.stringify(r.notifications)})`);
+	ok(
+		bare && /\/zai-reserve <credits> \[soft\|hard\]/.test(bare.message) &&
+			/\/zai-reserve soft\|hard/.test(bare.message) &&
+			/\/zai-reserve off/.test(bare.message) &&
+			/soft: stop new prompts/.test(bare.message) && /hard: also abort in-flight/.test(bare.message),
+		`bare includes usage help and soft/hard explanation (got ${JSON.stringify(bare)})`,
+	);
 	await inst.commands.get("zai-reserve").handler("0", ctx);
 	ok(!existsSync(zaiStateFile), "0 is rejected (use off) and persists nothing");
 	ok(r.notifications.some((n) => /positive number of credits.*zai-reserve off/.test(n.message)), `0 tells user to use off (got ${JSON.stringify(r.notifications)})`);

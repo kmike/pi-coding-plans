@@ -168,6 +168,12 @@ function stopMessage(hit: ReserveHit): string {
 }
 
 const USAGE = "/zai-reserve <credits> [soft|hard] | /zai-reserve soft|hard [credits] | /zai-reserve off";
+const HELP = [
+	"/zai-reserve <credits> [soft|hard]  set weekly floor (soft default)",
+	"/zai-reserve soft|hard              switch mode, keep floor",
+	"/zai-reserve off                    disable",
+	"soft: stop new prompts below the floor; hard: also abort in-flight requests",
+].join("\n");
 
 export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiReserve {
 	let state = loadState();
@@ -214,7 +220,7 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 				const tokens = (args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
 
 				if (tokens.length === 0) {
-					ctx.ui.notify(`z.ai weekly credit reserve: ${statusLine()} — ${USAGE}`, "info");
+					ctx.ui.notify(`z.ai weekly credit reserve: ${statusLine()}\n${HELP}`, "info");
 					return;
 				}
 				if (tokens.length === 1 && tokens[0] === "off") {
