@@ -5,6 +5,7 @@ Coding-plan usage and prepaid credit balances in [pi](https://github.com/earendi
 ```
 [zai Pro 42% 3h · 11% 6d]
 [Kimi Allegretto · auto · 3% 45m · 1% 6d]
+[Token Pass 20% 3h · 3% 30d]
 [OpenRouter · $75.25]
 ```
 
@@ -20,6 +21,7 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 |---|---|---|
 | `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
 | `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
+| `vercel-ai-gateway` — Vercel Token Pass | `AI_GATEWAY_API_KEY` or `/login` | Monthly allowance, plus the 5-hour window on Token Pass ($5/month); shown only on featured Token Pass models |
 | `openrouter` — OpenRouter | `OPENROUTER_API_KEY` or `/login openrouter` | Remaining prepaid credit balance in USD, capped by any per-key limit |
 
 (The z.ai China endpoint, `zai-coding-cn`, is not supported yet.)
