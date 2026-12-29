@@ -1,7 +1,7 @@
 /**
  * A coding-plan adapter: knows how to fetch one plan's usage and render it as
  * footer row parts. The runtime in index.ts owns the lifecycle (activation,
- * polling, stale-ctx guards) — an adapter is just these four members.
+ * polling, stale-ctx guards) — an adapter is just these members.
  *
  * Adding support for another coding plan = a new adapter module in
  * src/adapters/ implementing this interface + one line in index.ts.

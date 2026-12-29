@@ -663,17 +663,19 @@ await group("vercel token pass activates only on featured models", async () => {
 	ok(shown && /Token Pass/.test(shown.text) && /20%/.test(shown.text), `featured model shows the row (got ${JSON.stringify(shown)})`);
 	ok(qf.vercel === 1, `featured model fetches credits (got ${qf.vercel})`);
 
-	// Same provider, non-featured model: row cleared immediately.
-	const off = usageCtx("vercel-ai-gateway", "anthropic/claude-sonnet-5", { vercelKey: "KEY" });
-	await fire("model_select", {}, off.ctx);
-	const cleared = off.statuses[off.statuses.length - 1];
+	// Same provider, non-featured model, same ctx object (as pi reuses it):
+	// the row is cleared immediately.
+	const before = qf.vercel;
+	feat.ctx.model = { ...feat.ctx.model, id: "anthropic/claude-sonnet-5" };
+	await fire("model_select", {}, feat.ctx);
+	const cleared = feat.statuses[feat.statuses.length - 1];
 	ok(cleared && cleared.text === undefined, `row cleared on non-featured model (got ${JSON.stringify(cleared)})`);
 
-	// Back to a featured model within the poll window: cached row returns, no refetch.
-	const before = qf.vercel;
-	const back = usageCtx("vercel-ai-gateway", "moonshotai/kimi-k3", { vercelKey: "KEY" });
-	await fire("model_select", {}, back.ctx);
-	const restored = back.statuses[back.statuses.length - 1];
+	// Back to a featured model on the same ctx within the poll window: cached
+	// row returns, no refetch.
+	feat.ctx.model = { ...feat.ctx.model, id: "moonshotai/kimi-k3" };
+	await fire("model_select", {}, feat.ctx);
+	const restored = feat.statuses[feat.statuses.length - 1];
 	ok(restored && /Token Pass/.test(restored.text), `row restored from cache (got ${JSON.stringify(restored)})`);
 	await new Promise((r) => setTimeout(r, 20));
 	ok(qf.vercel === before, `fresh cache reused — no refetch (got ${qf.vercel}, want ${before})`);
