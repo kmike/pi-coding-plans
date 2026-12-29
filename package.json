@@ -1,7 +1,7 @@
 {
   "name": "pi-coding-plans",
   "version": "1.0.0",
-  "description": "Coding-plan usage in pi's footer — z.ai GLM Coding Plan and Kimi Code quota windows with pace projection; optional Kimi k3-256k ↔ 1M auto-switching",
+  "description": "Coding-plan usage in pi's footer — z.ai GLM Coding Plan, Kimi Code and OpenCode Go quota windows with pace projection; optional Kimi k3-256k ↔ 1M auto-switching",
   "license": "MIT",
   "author": "Mikhail Korobov",
   "keywords": [

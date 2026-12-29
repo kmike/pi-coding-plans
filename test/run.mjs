@@ -21,7 +21,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
 const EXT_DIR = pathResolve(new URL(".", import.meta.url).pathname, "..");
@@ -30,8 +30,19 @@ const PI_ROOT = findPiRoot();
 // ─── bootstrap: find pi, typecheck, load via jiti ────────────────────────────
 function findPiRoot() {
 	try {
-		const require = createRequire(import.meta.url);
-		return pathResolve(require.resolve("@earendil-works/pi-coding-agent/package.json"), "..");
+		// Resolve the ESM entry, then walk up to its package root. Newer pi
+		// releases export neither ./package.json nor a CJS main, so the old
+		// createRequire(…).resolve("…/package.json") lookup fails.
+		let dir = pathResolve(fileURLToPath(new URL(".", import.meta.resolve("@earendil-works/pi-coding-agent"))));
+		for (let i = 0; i < 6; i++) {
+			const pkgFile = join(dir, "package.json");
+			if (existsSync(pkgFile)) {
+				try {
+					if (JSON.parse(readFileSync(pkgFile, "utf8")).name === "@earendil-works/pi-coding-agent") return dir;
+				} catch { /* keep walking */ }
+			}
+			dir = pathResolve(dir, "..");
+		}
 	} catch { /* fall through */ }
 	for (const guess of [
 		"/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent",
@@ -99,6 +110,7 @@ const { createJiti } = await import(pathToFileURL(req.resolve("jiti")).href);
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const ext = await jiti.import(join(EXT_DIR, "index.ts"), { default: true });
 const zaiMod = await jiti.import(join(EXT_DIR, "src", "adapters", "zai.ts"));
+const goMod = await jiti.import(join(EXT_DIR, "src", "adapters", "opencode-go.ts"));
 
 // ─── tiny test harness ───────────────────────────────────────────────────────
 let passed = 0, failed = 0;
@@ -139,9 +151,9 @@ const fakePi = () => {
 };
 
 // Mock ctx whose active model is configurable. statuses[] captures setStatus
-// calls. opts.kimiKey / opts.zaiKey control which plans have an API key
-// (default: kimi only, so zai stays silent in kimi-focused groups; the
-// adapters are quiet on a missing key). opts.entries: number of message
+// calls. opts.kimiKey / opts.zaiKey / opts.opencodeGoKey control which plans
+// have an API key (default: kimi only, so the others stay silent in
+// kimi-focused groups; the adapters are quiet on a missing key). opts.entries: number of message
 // entries in the session (0 = fresh, drives auto-downgrade).
 // opts.extraEntries: extra entries to append (e.g. a compaction marker).
 // opts.scopedModels: scoped model list.
@@ -149,13 +161,14 @@ const fakePi = () => {
 // fresh one — already contains model_change + thinking_level_change meta
 // entries (sdk.js appends them at creation so they survive resume).
 const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
-	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined } = opts;
+	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined, opencodeGoKey = undefined } = opts;
 	const s = [];
 	const notifications = [];
 	const baseUrl =
 		provider === "kimi-coding" ? "https://api.kimi.com/coding"
 		: provider === "zai" ? "https://api.z.ai/api/coding/paas/v4"
-		: "https://opencode.ai/zen/go/v1";
+		: provider === "opencode-go" ? "https://opencode.ai/inference/go/openai/v1"
+		: "https://example.invalid/v1";
 	const ctx = {
 		ui: {
 			theme,
@@ -164,7 +177,11 @@ const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
 		},
 		hasUI: true,
 		modelRegistry: {
-			getApiKeyForProvider: async (p) => (p === "kimi-coding" ? kimiKey : p === "zai" ? zaiKey : undefined),
+			getApiKeyForProvider: async (p) =>
+				p === "kimi-coding" ? kimiKey
+				: p === "zai" ? zaiKey
+				: p === "opencode-go" ? opencodeGoKey
+				: undefined,
 			find: (p, id) =>
 				p === "kimi-coding" && id === "k3"
 					? { provider: p, id, contextWindow: 1048576 }
@@ -218,9 +235,18 @@ const tokenLimit = (pct, resetMsFromNow, type = "TOKENS_LIMIT", unit = 3, number
 	type, unit, number, percentage: pct, nextResetTime: Date.now() + resetMsFromNow,
 });
 const zaiPayload = (limits, level = "pro") => ({ success: true, code: 200, data: { level, limits } });
+// OpenCode Go usage payload: 5h / weekly / monthly meters, shape mirrored from
+// the live /inference/go/v1/usage endpoint.
+const goPayload = ({ rolling = 30, weekly = 50, monthly = 60 } = {}) => ({
+	usage: {
+		rolling: { status: "ok", percent: rolling, resetsAt: iso(5 * 3600 * 1000) },
+		weekly: { status: "ok", percent: weekly, resetsAt: iso(7 * 24 * 3600 * 1000) },
+		monthly: { status: "ok", percent: monthly, resetsAt: iso(20 * 24 * 3600 * 1000) },
+	},
+});
 
-// Fetch router covering all three endpoints. counters: { usages, me, zai }.
-const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)], meFails = false } = {}) =>
+// Fetch router covering all four endpoints. counters: { usages, me, zai, go }.
+const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)], meFails = false, go = goPayload() } = {}) =>
 	async (url) => {
 		const u = String(url);
 		if (u.endsWith("/coding/v1/usages")) {
@@ -236,6 +262,10 @@ const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(4
 		if (u.endsWith("/api/monitor/usage/quota/limit")) {
 			if (counters) counters.zai++;
 			return jsonResponse(zaiPayload(zaiLimits));
+		}
+		if (u.endsWith("/inference/go/v1/usage")) {
+			if (counters) counters.go++;
+			return jsonResponse(go);
 		}
 		return { ok: false, status: 404, headers: new Headers(), text: async () => "" };
 	};
@@ -254,6 +284,97 @@ await group("zai peak hours window", () => {
 	ok(zaiMod.isPeakHours(D(2026, 8, 3, 10, 1)) === false, "Mon after window → off-peak");
 	ok(zaiMod.isPeakHours(D(2026, 8, 8, 7, 0)) === false, "Sat 07:00 UTC (weekend) → off-peak");
 	ok(zaiMod.isPeakHours(D(2026, 8, 9, 7, 0)) === false, "Sun 07:00 UTC (weekend) → off-peak");
+});
+
+// ═══ OpenCode Go adapter ═════════════════════════════════════════════════════
+
+// ─── 0b. DeepSeek peak window: Mon–Fri 01:00–04:00 and 06:00–10:00 UTC ─────
+await group("opencode-go DeepSeek peak hours window", () => {
+	const D = (y, m, d, h, mi = 0) => new Date(Date.UTC(y, m - 1, d, h, mi));
+	// 2026-08-03 = Monday, 2026-08-08 = Saturday, 2026-08-09 = Sunday.
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 0, 59)) === false, "Mon 00:59 UTC → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 1, 0)) === true, "boundary start 01:00 UTC inclusive → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 3, 59)) === true, "just before end 03:59 UTC → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 4, 0)) === false, "boundary end 04:00 UTC exclusive → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 5, 59)) === false, "Mon between windows → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 6, 0)) === true, "boundary start 06:00 UTC inclusive → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 9, 59)) === true, "just before end 09:59 UTC → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 10, 0)) === false, "boundary end 10:00 UTC exclusive → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 8, 2, 0)) === false, "Sat 02:00 UTC (weekend) → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 9, 7, 0)) === false, "Sun 07:00 UTC (weekend) → off-peak");
+});
+
+// ─── 0c. peak tag appears only on DeepSeek models during the peak window ──
+await group("opencode-go peak tag is DeepSeek-only and time-gated", () => {
+	const quota = {
+		rows: [
+			{ pct: 30, windowH: 5, resetMs: Date.now() + 3 * 3600 * 1000 },
+			{ pct: 50, windowH: 168, resetMs: Date.now() + 4 * 24 * 3600 * 1000 },
+			{ pct: 60, windowH: 720, resetMs: Date.now() + 20 * 24 * 3600 * 1000 },
+		],
+	};
+	const partsAt = (iso, modelId) => {
+		const RealDate = globalThis.Date;
+		class FixedDate extends RealDate {
+			constructor(...args) {
+				if (args.length === 0) super(iso);
+				else super(...args);
+			}
+		}
+		globalThis.Date = FixedDate;
+		try {
+			const { ctx } = usageCtx("opencode-go", modelId, { opencodeGoKey: "GO" });
+			return goMod.opencodeGoAdapter.parts(ctx, quota);
+		} finally {
+			globalThis.Date = RealDate;
+		}
+	};
+	const hasPeak = (parts) => parts.some((p) => p.includes("<warning>peak</>"));
+
+	ok(hasPeak(partsAt("2026-08-03T02:00:00Z", "deepseek-v4.1-flash")), "Mon 02:00 UTC + deepseek-v4.1-flash → peak tag");
+	ok(hasPeak(partsAt("2026-08-03T07:00:00Z", "deepseek-v4-pro")), "Mon 07:00 UTC + deepseek-v4-pro → peak tag");
+	ok(hasPeak(partsAt("2026-08-03T08:30:00Z", "deepseek-v4.1-flash-fast")), "Mon 08:30 UTC + deepseek-v4.1-flash-fast → peak tag");
+	ok(!hasPeak(partsAt("2026-08-03T02:00:00Z", "glm-5.3")), "Mon 02:00 UTC + non-DeepSeek model → no peak tag");
+	ok(!hasPeak(partsAt("2026-08-03T04:30:00Z", "deepseek-v4.1-flash")), "Mon 04:30 UTC + DeepSeek → no peak tag");
+	ok(!hasPeak(partsAt("2026-08-08T02:00:00Z", "deepseek-v4.1-flash")), "Sat 02:00 UTC + DeepSeek → no peak tag");
+	ok(!hasPeak(partsAt("2026-08-03T02:00:00Z", "kimi-k3")), "Mon 02:00 UTC + kimi-k3 → no peak tag");
+});
+
+// ─── 0d. opencode-go lifecycle: usage meters render, shutdown clears ──────
+await group("opencode-go usage status lifecycle", async () => {
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" });
+	const qf = { usages: 0, me: 0, zai: 0, go: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf, go: goPayload({ rolling: 30, weekly: 50, monthly: 60 }) });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.go === 1, `session_start fetches Go usage once (got ${qf.go})`);
+	ok(qf.usages === 0 && qf.me === 0 && qf.zai === 0, `other plan endpoints untouched (got ${JSON.stringify(qf)})`);
+	const last = statuses[statuses.length - 1];
+	ok(last && last.key === "coding-plans" && /OpenCode Go/.test(last.text), `renders OpenCode Go label (got ${JSON.stringify(last)})`);
+	ok(last && /30%/.test(last.text) && /50%/.test(last.text) && /60%/.test(last.text), `renders rolling/weekly/monthly percentages (got ${JSON.stringify(last)})`);
+	ok(last && /30%.*5h/.test(last.text) && /50%.*7d/.test(last.text) && /60%.*20d/.test(last.text), `renders window reset tags (got ${JSON.stringify(last)})`);
+
+	const before = qf.go;
+	statuses.length = 0;
+	await inst.fire("session_shutdown", {}, ctx);
+	const cleared = statuses[statuses.length - 1];
+	ok(cleared && cleared.key === "coding-plans" && cleared.text === undefined, `session_shutdown clears the status (got ${JSON.stringify(cleared)})`);
+	await new Promise((r) => setTimeout(r, 30));
+	ok(qf.go === before, `no further Go fetch after shutdown (got ${qf.go})`);
+
+	// Missing Go key: silent, no fetch, no error line.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: null }));
+	qf.go = 0;
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.go === 0, `no Go key fetches nothing (got ${qf.go})`);
+	const quiet = statuses[statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `no Go key shows nothing (got ${JSON.stringify(quiet)})`);
 });
 
 // ─── 1. zai lifecycle: session_start shows, session_shutdown clears ──────────
@@ -283,7 +404,7 @@ await group("zai usage status lifecycle", async () => {
 	// Unhandled provider active: reconcile() stops, so no status line, no fetch.
 	inst = fakePi();
 	ext(inst.pi);
-	({ ctx, statuses } = usageCtx("opencode-go", "glm-5.2", { zaiKey: "KEY" }));
+	({ ctx, statuses } = usageCtx("other-provider", "glm-5.2", { zaiKey: "KEY" }));
 	qf.zai = 0;
 	globalThis.fetch = fetchRouter({ counters: qf });
 	await inst.fire("session_start", {}, ctx);
@@ -626,7 +747,7 @@ await group("provider switch is immediate and cache-aware", async () => {
 
 	// Cycling through a non-plan provider also keeps the cache: the row is
 	// removed immediately (stop) but the data survives for the return trip.
-	const op = usageCtx("opencode-go", "glm-5.2", { zaiKey: "KEY" });
+	const op = usageCtx("other-provider", "glm-5.2", { zaiKey: "KEY" });
 	await fire("model_select", {}, op.ctx);
 	const cleared = op.statuses[op.statuses.length - 1];
 	ok(cleared && cleared.text === undefined, `row removed immediately on a non-plan provider (got ${JSON.stringify(cleared)})`);

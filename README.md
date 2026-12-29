@@ -19,6 +19,7 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 |---|---|---|
 | `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
 | `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
+| `opencode-go` — OpenCode Go | `OPENCODE_API_KEY` | 5-hour, weekly and monthly allowance, `peak` tag on DeepSeek models during weekday peak hours (2× burn) |
 
 (The z.ai China endpoint, `zai-coding-cn`, is not supported yet.)
 
