@@ -1,14 +1,15 @@
 # pi-coding-plans
 
-Coding-plan usage in [pi](https://github.com/earendil-works/pi)'s footer — keep an eye on your subscription quota while you work.
+Coding-plan usage and prepaid credit balances in [pi](https://github.com/earendil-works/pi)'s footer — keep an eye on your quota or balance while you work.
 
 ```
 [zai Pro 42% 3h · 11% 6d]
 [Kimi Allegretto · auto · 3% 45m · 1% 6d]
 [OpenCode Go 30% 3h · 50% 4d · 80% 20d]
+[OpenRouter · $75.25]
 ```
 
-Each window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate.
+Each quota window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate. The OpenRouter row shows your remaining prepaid balance in US dollars: green is comfortable, yellow is below $5, red is exhausted.
 
 ## Zero configuration
 
@@ -21,6 +22,7 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 | `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
 | `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
 | `opencode-go` — OpenCode Go | `OPENCODE_API_KEY` | 5-hour, weekly and monthly allowance, `peak` tag on DeepSeek models during weekday peak hours (2× burn) |
+| `openrouter` — OpenRouter | `OPENROUTER_API_KEY` or `/login openrouter` | Remaining prepaid credit balance in USD, capped by any per-key limit |
 
 (The z.ai China endpoint, `zai-coding-cn`, is not supported yet.)
 
