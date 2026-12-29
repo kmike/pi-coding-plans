@@ -91,6 +91,9 @@ function parseUsage(json: any): OpenCodeGoQuota {
 		const resetMs = typeof meter?.resetsAt === "string" ? Date.parse(meter.resetsAt) : NaN;
 		rows.push({ pct: Math.round(pct), windowH, resetMs });
 	}
+	// All three meters are expected. An empty object would otherwise render a
+	// bare "OpenCode Go" label instead of surfacing a changed response shape.
+	if (rows.length === 0) throw new Error("unexpected response");
 	return { rows };
 }
 

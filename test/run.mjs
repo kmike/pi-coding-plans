@@ -375,6 +375,16 @@ await group("opencode-go usage status lifecycle", async () => {
 	ok(qf.go === 0, `no Go key fetches nothing (got ${qf.go})`);
 	const quiet = statuses[statuses.length - 1];
 	ok(!quiet || quiet.text === undefined, `no Go key shows nothing (got ${JSON.stringify(quiet)})`);
+
+	// Malformed usage payload surfaces as an error, not a bare label.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" }));
+	globalThis.fetch = fetchRouter({ go: { usage: {} } });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	const errored = statuses[statuses.length - 1];
+	ok(errored && /OpenCode Go unexpected response/.test(errored.text), `malformed payload shows an error (got ${JSON.stringify(errored)})`);
 });
 
 // ─── 1. zai lifecycle: session_start shows, session_shutdown clears ──────────
