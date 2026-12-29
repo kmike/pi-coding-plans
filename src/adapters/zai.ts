@@ -89,10 +89,10 @@ function hostFor(model?: { baseUrl?: string }): string {
 }
 
 /**
- * @param getReserveCredits current credit reserve floor (0 = off); read at
- *   render time so a /zai-reserve change repaints the tag immediately.
+ * @param getWeeklyCredits current weekly credit reserve floor (0 = off); read
+ *   at render time so a /zai-reserve change repaints the tag immediately.
  */
-export function createZaiAdapter(getReserveCredits: () => number = () => 0): PlanAdapter<ZaiQuota> {
+export function createZaiAdapter(getWeeklyCredits: () => number = () => 0): PlanAdapter<ZaiQuota> {
 	return {
 		provider: "zai",
 		label: "zai",
@@ -117,7 +117,7 @@ export function createZaiAdapter(getReserveCredits: () => number = () => 0): Pla
 			// unlike kimi's which is only a 429-overload hint with no quota effect. No
 			// rate number — the multiplier is plan-dependent and not API-exposed.
 			if (isPeakHours(new Date())) parts.push(theme.fg("warning", "peak"));
-			const reserve = getReserveCredits();
+			const reserve = getWeeklyCredits();
 			if (reserve > 0 && cached.limits.some(isWeeklyCreditLimit)) {
 				const hit = reserveHit(cached, reserve);
 				parts.push(theme.fg(hit ? "warning" : "dim", `reserve ${Math.round(reserve)}`));

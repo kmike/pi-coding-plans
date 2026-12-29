@@ -40,13 +40,20 @@ same credit pool — an MCP call costs 1.2 credits at the current multipliers.
 `/zai-reserve` keeps a floor in the **weekly** credits for the tools (the
 5-hour window resets too often to reserve against):
 
-- **soft stop** — a new prompt on the z.ai model is refused once the weekly
-  window has that many credits left or fewer; the current run finishes;
-- **hard stop** — same, and an in-flight request is aborted before it reaches
-  the provider if the weekly quota crosses the floor during a run.
+- **soft stop** — a new prompt on the z.ai model is refused at or below the
+  floor. The prompt is not sent; re-send it after switching model or lowering
+  the reserve. The current run and direct requests such as compaction continue.
+  If quota cannot be fetched, soft mode warns and allows the prompt.
+- **hard stop** — the same prompt check, plus a fresh quota check before every
+  provider request, including compaction and summaries. After a turn it waits
+  up to about three seconds for usage to propagate, then fetches with a
+  five-second timeout. It refuses new prompts and aborts before the next
+  request on a hit **or when quota cannot be verified**. An already-streaming response is not interrupted
+  by this check. In the interactive UI, queued messages return to the editor,
+  as with Escape.
 
 ```
-/zai-reserve              show the current setting
+/zai-reserve              show the current setting and usage help
 /zai-reserve 500          set a weekly floor of 500 credits (keeps the mode)
 /zai-reserve 500 hard     set the floor and use hard stop
 /zai-reserve hard         switch to hard stop, keep the floor
@@ -55,10 +62,16 @@ same credit pool — an MCP call costs 1.2 credits at the current multipliers.
 ```
 
 Soft stop is the default; setting `/zai-reserve 500` on its own keeps the
-current mode. Use `/zai-reserve off` to disable (0 is not a threshold). The dim
-`reserve N` tag in the footer shows the floor and turns warning-colored when
-hit. Web tools stay callable, so switch to another model to keep coding. Legacy
-token-window plans are unaffected.
+current mode. Credits must be a positive whole number; use `off`, not `0`, to
+disable. The command is available without an API key, so it can be configured
+before login. The dim `reserve N` footer tag turns warning-colored on a hit.
+
+The reserve does not block the web tools themselves, but they still need
+available 5-hour credits and any tool-specific allowance. Switch to another
+model to keep coding while z.ai prompts are stopped. A successful legacy
+`TOKENS_LIMIT` response is not reserve-limited. Quota is account-wide and
+updated asynchronously, so even hard mode is a safeguard, not a transactional
+guarantee.
 
 ## Install
 
