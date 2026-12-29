@@ -15,6 +15,13 @@ export interface PlanAdapter<C> {
 	 */
 	label: string;
 	/**
+	 * Optional gate on the active model: return false when the provider's
+	 * active model is not covered by this plan (default: all models). E.g.
+	 * Vercel Token Pass covers only featured models on the gateway, while
+	 * other gateway models bill standard AI Gateway credits.
+	 */
+	matches?(ctx: any): boolean;
+	/**
 	 * Fetch current usage. `cached` is this adapter's previous value, so
 	 * slow-changing auxiliary data can ride along instead of being refetched
 	 * (e.g. kimi's /me plan name).

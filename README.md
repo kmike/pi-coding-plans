@@ -5,6 +5,7 @@ Coding-plan usage in [pi](https://github.com/earendil-works/pi)'s footer — kee
 ```
 [zai Pro 42% 3h · 11% 6d]
 [Kimi Allegretto · auto · 3% 45m · 1% 6d]
+[Token Pass 20% 3h · 3% 30d]
 ```
 
 Each window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate.
@@ -19,6 +20,7 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 |---|---|---|
 | `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
 | `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
+| `vercel-ai-gateway` — Vercel Token Pass | `AI_GATEWAY_API_KEY` or `/login` | Monthly allowance, plus the 5-hour window on Token Pass ($5/month); shown only on featured Token Pass models |
 
 (The z.ai China endpoint, `zai-coding-cn`, is not supported yet.)
 

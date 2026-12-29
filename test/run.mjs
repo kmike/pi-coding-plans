@@ -14,14 +14,15 @@
 //     setStatus calls — including the stale-ctx regression that used to crash
 //     the host with an unhandled rejection.
 //
-// No network is hit: the /api/monitor/usage/quota/limit (z.ai) and
-// /coding/v1/usages + /coding/v1/me (Kimi) responses are faked.
+// No network is hit: the /api/monitor/usage/quota/limit (z.ai),
+// /coding/v1/usages + /coding/v1/me (Kimi), and /v1/credits (Vercel) responses
+// are faked.
 
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
 const EXT_DIR = pathResolve(new URL(".", import.meta.url).pathname, "..");
@@ -30,8 +31,20 @@ const PI_ROOT = findPiRoot();
 // ─── bootstrap: find pi, typecheck, load via jiti ────────────────────────────
 function findPiRoot() {
 	try {
-		const require = createRequire(import.meta.url);
-		return pathResolve(require.resolve("@earendil-works/pi-coding-agent/package.json"), "..");
+		// pi is ESM-only and its exports map exposes neither "./package.json"
+		// nor a require entry, so resolve the ESM entry and walk up to its root.
+		let dir = pathResolve(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")), "..");
+		for (;;) {
+			const pkg = join(dir, "package.json");
+			if (existsSync(pkg)) {
+				try {
+					if (JSON.parse(readFileSync(pkg, "utf8")).name === "@earendil-works/pi-coding-agent") return dir;
+				} catch { /* keep walking */ }
+			}
+			const parent = pathResolve(dir, "..");
+			if (parent === dir) break;
+			dir = parent;
+		}
 	} catch { /* fall through */ }
 	for (const guess of [
 		"/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent",
@@ -139,9 +152,9 @@ const fakePi = () => {
 };
 
 // Mock ctx whose active model is configurable. statuses[] captures setStatus
-// calls. opts.kimiKey / opts.zaiKey control which plans have an API key
-// (default: kimi only, so zai stays silent in kimi-focused groups; the
-// adapters are quiet on a missing key). opts.entries: number of message
+// calls. opts.kimiKey / opts.zaiKey / opts.vercelKey control which plans have
+// an API key (default: kimi only, so the others stay silent in kimi-focused
+// groups; the adapters are quiet on a missing key). opts.entries: number of message
 // entries in the session (0 = fresh, drives auto-downgrade).
 // opts.extraEntries: extra entries to append (e.g. a compaction marker).
 // opts.scopedModels: scoped model list.
@@ -149,12 +162,13 @@ const fakePi = () => {
 // fresh one — already contains model_change + thinking_level_change meta
 // entries (sdk.js appends them at creation so they survive resume).
 const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
-	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined } = opts;
+	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined, vercelKey = undefined } = opts;
 	const s = [];
 	const notifications = [];
 	const baseUrl =
 		provider === "kimi-coding" ? "https://api.kimi.com/coding"
 		: provider === "zai" ? "https://api.z.ai/api/coding/paas/v4"
+		: provider === "vercel-ai-gateway" ? "https://ai-gateway.vercel.sh"
 		: "https://opencode.ai/zen/go/v1";
 	const ctx = {
 		ui: {
@@ -164,7 +178,8 @@ const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
 		},
 		hasUI: true,
 		modelRegistry: {
-			getApiKeyForProvider: async (p) => (p === "kimi-coding" ? kimiKey : p === "zai" ? zaiKey : undefined),
+			getApiKeyForProvider: async (p) =>
+				p === "kimi-coding" ? kimiKey : p === "zai" ? zaiKey : p === "vercel-ai-gateway" ? vercelKey : undefined,
 			find: (p, id) =>
 				p === "kimi-coding" && id === "k3"
 					? { provider: p, id, contextWindow: 1048576 }
@@ -218,11 +233,30 @@ const tokenLimit = (pct, resetMsFromNow, type = "TOKENS_LIMIT", unit = 3, number
 	type, unit, number, percentage: pct, nextResetTime: Date.now() + resetMsFromNow,
 });
 const zaiPayload = (limits, level = "pro") => ({ success: true, code: 200, data: { level, limits } });
+// AI Gateway /v1/credits payload with an active $5 Token Pass: monthly
+// allowance 3% used (granted $5, remaining $4.85), 5h window 20% used
+// (limit $1, used $0.2), resetting 3h from now.
+const creditsPayload = (
+	{
+		granted = "5",
+		remaining = "4.85",
+		resetMsFromNow = 30 * 24 * 3600 * 1000,
+		window = { limit: "1", used: "0.2", started_at: iso(-2 * 3600 * 1000), resets_at: iso(3 * 3600 * 1000) },
+	} = {},
+) => ({
+	balance: "5",
+	token_pass: { granted, remaining, resets_at: iso(resetMsFromNow), window },
+	total_used: "0.15",
+});
 
-// Fetch router covering all three endpoints. counters: { usages, me, zai }.
-const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)], meFails = false } = {}) =>
+// Fetch router covering all four endpoints. counters: { usages, me, zai, vercel }.
+const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)], meFails = false, vercel = creditsPayload() } = {}) =>
 	async (url) => {
 		const u = String(url);
+		if (u.endsWith("/v1/credits")) {
+			if (counters) counters.vercel = (counters.vercel ?? 0) + 1;
+			return jsonResponse(vercel);
+		}
 		if (u.endsWith("/coding/v1/usages")) {
 			if (counters) counters.usages++;
 			return jsonResponse(kimi);
@@ -550,6 +584,139 @@ await group("kimi usage status survives a stale ctx", async () => {
 	await fire("agent_end", {}, fresh.ctx);
 	await new Promise((r) => setTimeout(r, 40)); // debounce (10ms) + fetch
 	ok(qf.usages === after + 1, `fetch path recovered after the halt (got ${qf.usages}, want ${after + 1})`);
+});
+
+// ═══ vercel token pass adapter ══════════════════════════════════════════════
+
+// ─── 6b. vercel lifecycle: shows on a featured model, silent without a pass/key ─
+await group("vercel token pass usage status lifecycle", async () => {
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("vercel-ai-gateway", "deepseek/deepseek-v4.1-flash-1214", { vercelKey: "KEY" });
+	const qf = { usages: 0, me: 0, zai: 0, vercel: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.vercel === 1, `session_start fetches credits once (got ${qf.vercel})`);
+	ok(qf.usages === 0 && qf.me === 0 && qf.zai === 0, `other endpoints untouched (got ${JSON.stringify(qf)})`);
+	const last = statuses[statuses.length - 1];
+	ok(last && last.key === "coding-plans" && /Token Pass/.test(last.text), `renders "Token Pass …" (got ${JSON.stringify(last)})`);
+	ok(last && /20%/.test(last.text) && /3%/.test(last.text), `renders both window pcts (got ${JSON.stringify(last)})`);
+	ok(last && last.text.indexOf("20%") < last.text.indexOf("3%"), `shorter window first (got ${JSON.stringify(last)})`);
+	ok(last && !/NaN/i.test(last.text) && !/zai|Kimi/.test(last.text), `no NaN, no other plan (got ${JSON.stringify(last)})`);
+	ok(last && last.text.startsWith("<dim>[</>") && last.text.endsWith("<dim>]\u00A0</>"), `wrapped in dim brackets + trailing NBSP (got ${JSON.stringify(last)})`);
+
+	const before = qf.vercel;
+	statuses.length = 0;
+	await inst.fire("session_shutdown", {}, ctx);
+	const cleared = statuses[statuses.length - 1];
+	ok(cleared && cleared.key === "coding-plans" && cleared.text === undefined, `session_shutdown clears the status (got ${JSON.stringify(cleared)})`);
+	await new Promise((r) => setTimeout(r, 30));
+	ok(qf.vercel === before, `no further fetch after shutdown (got ${qf.vercel})`);
+
+	// No gateway key: silent, no error line, no fetch.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("vercel-ai-gateway", "deepseek/deepseek-v4.1-flash", { vercelKey: null }));
+	qf.vercel = 0;
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.vercel === 0, `no vercel key fetches nothing (got ${qf.vercel})`);
+	const quiet = statuses[statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `no vercel key shows nothing (got ${JSON.stringify(quiet)})`);
+
+	// Gateway key present but no active Token Pass: silent, not an error.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("vercel-ai-gateway", "deepseek/deepseek-v4.1-flash", { vercelKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ vercel: { token_pass: null } });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	const noPass = statuses[statuses.length - 1];
+	ok(!noPass || noPass.text === undefined, `token_pass null shows nothing (got ${JSON.stringify(noPass)})`);
+});
+
+// ─── 6c. vercel activates only on featured Token Pass models ─────────────────
+// Token Pass credit covers only featured models; the gateway's other models
+// bill AI Gateway credits, so the row must not show there (and a same-provider
+// model switch must clear/restore it).
+await group("vercel token pass activates only on featured models", async () => {
+	const { pi, fire } = fakePi();
+	ext(pi);
+	const qf = { usages: 0, me: 0, zai: 0, vercel: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf });
+
+	// Non-featured gateway model (e.g. a Claude model): no fetch, no row.
+	const other = usageCtx("vercel-ai-gateway", "anthropic/claude-sonnet-5", { vercelKey: "KEY" });
+	await fire("session_start", {}, other.ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.vercel === 0, `non-featured model fetches nothing (got ${qf.vercel})`);
+	const quiet = other.statuses[other.statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `non-featured model shows nothing (got ${JSON.stringify(quiet)})`);
+
+	// Featured model on the same provider: row appears (a snapshotted alias too).
+	const feat = usageCtx("vercel-ai-gateway", "zai/glm-5.3", { vercelKey: "KEY" });
+	await fire("model_select", {}, feat.ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	const shown = feat.statuses[feat.statuses.length - 1];
+	ok(shown && /Token Pass/.test(shown.text) && /20%/.test(shown.text), `featured model shows the row (got ${JSON.stringify(shown)})`);
+	ok(qf.vercel === 1, `featured model fetches credits (got ${qf.vercel})`);
+
+	// Same provider, non-featured model: row cleared immediately.
+	const off = usageCtx("vercel-ai-gateway", "anthropic/claude-sonnet-5", { vercelKey: "KEY" });
+	await fire("model_select", {}, off.ctx);
+	const cleared = off.statuses[off.statuses.length - 1];
+	ok(cleared && cleared.text === undefined, `row cleared on non-featured model (got ${JSON.stringify(cleared)})`);
+
+	// Back to a featured model within the poll window: cached row returns, no refetch.
+	const before = qf.vercel;
+	const back = usageCtx("vercel-ai-gateway", "moonshotai/kimi-k3", { vercelKey: "KEY" });
+	await fire("model_select", {}, back.ctx);
+	const restored = back.statuses[back.statuses.length - 1];
+	ok(restored && /Token Pass/.test(restored.text), `row restored from cache (got ${JSON.stringify(restored)})`);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.vercel === before, `fresh cache reused — no refetch (got ${qf.vercel}, want ${before})`);
+});
+
+// ─── 6d. vercel Token Pass Plus (no 5h window) and API errors ────────────────
+await group("vercel token pass Plus, monthly math, and errors", async () => {
+	// Plus ($20): window is null; 25% monthly used (granted 20, remaining 15).
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("vercel-ai-gateway", "zai/glm-5.4", { vercelKey: "KEY" });
+	globalThis.fetch = fetchRouter({
+		vercel: { token_pass: { granted: "20", remaining: "15", resets_at: iso(20 * 24 * 3600 * 1000), window: null } },
+	});
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	let last = statuses[statuses.length - 1];
+	ok(last && /Token Pass/.test(last.text) && /25%/.test(last.text), `Plus renders monthly pct only (got ${JSON.stringify(last)})`);
+	ok(last && (last.text.match(/%/g) ?? []).length === 1, `no 5h window segment on Plus (got ${JSON.stringify(last)})`);
+	ok(last && !/NaN/i.test(last.text), `no NaN in output (got ${JSON.stringify(last)})`);
+
+	// An inactive 5h window (null reset time) must render 0% without NaN.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("vercel-ai-gateway", "zai/glm-5.4", { vercelKey: "KEY" }));
+	globalThis.fetch = fetchRouter({
+		vercel: creditsPayload({ remaining: "5", window: { limit: "1", used: "0", started_at: null, resets_at: null } }),
+	});
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /0%/.test(last.text), `inactive window renders 0% (got ${JSON.stringify(last)})`);
+	ok(last && !/NaN/i.test(last.text), `no NaN for a null window reset (got ${JSON.stringify(last)})`);
+
+	// HTTP error renders the label + error, like the other adapters.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("vercel-ai-gateway", "zai/glm-5.4", { vercelKey: "KEY" }));
+	globalThis.fetch = async () => ({ ok: false, status: 401, headers: new Headers(), text: async () => "" });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /Token Pass HTTP 401/.test(last.text), `HTTP error rendered (got ${JSON.stringify(last)})`);
 });
 
 // ═══ cross-plan ══════════════════════════════════════════════════════════════
