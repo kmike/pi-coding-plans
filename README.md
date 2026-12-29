@@ -36,19 +36,29 @@ Toggle with `/kimi-auto [on|off]`; the dim `auto` tag in the footer shows the cu
 ## z.ai credit reserve
 
 On V3 plans, model usage and MCP tools (web search, web fetch, zread) share the
-same 5-hour and weekly credit windows — an MCP call costs 1.2 credits at the
-current multipliers. `/zai-reserve <credits>` keeps a floor of credits for the
-tools:
+same credit pool — an MCP call costs 1.2 credits at the current multipliers.
+`/zai-reserve` keeps a floor in the **weekly** credits for the tools (the
+5-hour window resets too often to reserve against):
 
-- **soft stop** — a new prompt on the z.ai model is refused once any credit
-  window has that many credits left or fewer;
-- **hard stop** — an in-flight request is aborted before it reaches the
-  provider if the quota crosses the floor during a run.
+- **soft stop** — a new prompt on the z.ai model is refused once the weekly
+  window has that many credits left or fewer; the current run finishes;
+- **hard stop** — same, and an in-flight request is aborted before it reaches
+  the provider if the weekly quota crosses the floor during a run.
 
-The dim `reserve N` tag in the footer shows the floor and turns warning-colored
-when hit. Web tools stay callable, so switch to another model to keep coding.
-`/zai-reserve off` disables the reserve; `/zai-reserve` shows the current
-setting. Legacy token-window plans are unaffected.
+```
+/zai-reserve              show the current setting
+/zai-reserve 500          set a weekly floor of 500 credits (keeps the mode)
+/zai-reserve 500 hard     set the floor and use hard stop
+/zai-reserve hard         switch to hard stop, keep the floor
+/zai-reserve soft         switch to soft stop, keep the floor
+/zai-reserve off          disable the reserve
+```
+
+Soft stop is the default; setting `/zai-reserve 500` on its own keeps the
+current mode. Use `/zai-reserve off` to disable (0 is not a threshold). The dim
+`reserve N` tag in the footer shows the floor and turns warning-colored when
+hit. Web tools stay callable, so switch to another model to keep coding. Legacy
+token-window plans are unaffected.
 
 ## Install
 

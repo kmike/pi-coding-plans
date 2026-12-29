@@ -1078,35 +1078,39 @@ await group("status tag + state migration", async () => {
 
 // ═══ z.ai credit reserve ═════════════════════════════════════════════════════
 
-// ─── 11. reserve evaluation: V3 CREDIT_LIMIT rows, tightest window wins ───────
+// ─── 11. reserve evaluation: weekly CREDIT_LIMIT only ────────────────────────
 await group("zai credit reserve evaluation", () => {
-	const { reserveHit, creditRemaining } = reserveMod;
+	const { reserveHit, creditRemaining, isWeeklyCreditLimit } = reserveMod;
 	const five = creditLimit(500, 3 * 3600 * 1000, { cap: 12000 });
 	const weekly = creditLimit(3000, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 });
 	const quota = { level: "pro", limits: [five, weekly, { type: "TIME_LIMIT", unit: 5, number: 1, usage: 100, currentValue: 100, remaining: 0, percentage: 100, nextResetTime: 1e9 }] };
 
 	ok(creditRemaining(five) === 500, `creditRemaining reads remaining (got ${creditRemaining(five)})`);
-	const derived = { type: "CREDIT_LIMIT", unit: 3, number: 5, usage: 12000, currentValue: 11400, percentage: 95, nextResetTime: 0 };
+	const derived = { type: "CREDIT_LIMIT", unit: 6, number: 1, usage: 60000, currentValue: 59400, percentage: 99, nextResetTime: 0 };
 	ok(creditRemaining(derived) === 600, `creditRemaining derives cap-used when remaining absent (got ${creditRemaining(derived)})`);
 	ok(creditRemaining(tokenLimit(42, 1000)) === undefined, "TOKENS_LIMIT is not a credit row");
 	ok(creditRemaining({ type: "TIME_LIMIT", unit: 5, number: 1, usage: 100, currentValue: 90, remaining: 10, percentage: 90, nextResetTime: 0 }) === undefined, "TIME_LIMIT is not a credit row");
+	ok(isWeeklyCreditLimit(five) === false && isWeeklyCreditLimit(weekly) === true, "only the weekly credit row is reserved");
 
-	let hit = reserveHit(quota, 600);
-	ok(hit && hit.remaining === 500 && hit.windowLabel === "5h", `600 reserve hits the 5h window at 500 left (got ${JSON.stringify(hit)})`);
-	ok(reserveHit(quota, 500)?.remaining === 500, "exactly at the floor counts as hit (<=)");
-	ok(reserveHit(quota, 499) === undefined, "below the floor is not hit");
+	// 5h at 500 is ignored; weekly at 3000 is above the floor.
+	ok(reserveHit(quota, 600) === undefined, "5h window below reserve is ignored; weekly above floor does not hit");
+	// Weekly below the floor hits even though 5h is still high.
+	let hit = reserveHit({ level: "pro", limits: [five, creditLimit(500, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 })] }, 600);
+	ok(hit && hit.remaining === 500 && hit.windowLabel === "weekly", `weekly window hits at 500 left (got ${JSON.stringify(hit)})`);
+	ok(reserveHit({ level: "pro", limits: [creditLimit(100, 3 * 3600 * 1000), creditLimit(500, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 })] }, 600)?.remaining === 500, "low 5h window does not override the weekly balance");
+	ok(reserveHit({ level: "pro", limits: [weekly, creditLimit(500, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 })] }, 500)?.remaining === 500, "exactly at the floor counts as hit (<=)");
+	ok(reserveHit({ level: "pro", limits: [weekly, creditLimit(500, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 })] }, 499) === undefined, "below the floor is not hit");
 	ok(reserveHit(quota, 0) === undefined, "reserve 0 disables the check");
-	// Tightest window (smallest remaining) chosen when several are below.
-	const both = { level: "pro", limits: [creditLimit(400, 1), creditLimit(200, 2, { unit: 6, number: 1, cap: 60000 })] };
-	hit = reserveHit(both, 500);
-	ok(hit && hit.remaining === 200 && hit.windowLabel === "weekly", `tightest window wins (got ${JSON.stringify(hit)})`);
 	ok(reserveMod.zaiWindowLabel(five) === "5h" && reserveMod.zaiWindowLabel(weekly) === "weekly", "window labels");
 });
 
-// ─── 12. /zai-reserve: lazy registration, persistence, footer tag ────────────
+// ─── 12. /zai-reserve: lazy registration, commands, persistence, footer tag ──
 await group("/zai-reserve command + footer tag", async () => {
 	rmSync(zaiStateFile, { force: true });
-	const limits = [creditLimit(5000, 3 * 3600 * 1000)];
+	const limits = [
+		creditLimit(5000, 3 * 3600 * 1000),
+		creditLimit(30000, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 }),
+	];
 
 	// No zai key → command not registered.
 	let inst = fakePi();
@@ -1116,7 +1120,7 @@ await group("/zai-reserve command + footer tag", async () => {
 	await inst.fire("session_start", {}, ctx);
 	ok(!inst.commands.has("zai-reserve"), "no zai key: /zai-reserve not registered");
 
-	// Key present → registered; bare shows off; invalid arg changes nothing.
+	// Key present → registered; bare shows off; invalid args change nothing.
 	inst = fakePi();
 	ext(inst.pi);
 	let r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
@@ -1127,26 +1131,42 @@ await group("/zai-reserve command + footer tag", async () => {
 	ok(inst.commands.has("zai-reserve"), "zai key present: /zai-reserve registered");
 	await inst.commands.get("zai-reserve").handler("", ctx);
 	ok(r.notifications.some((n) => /credit reserve: off/.test(n.message)), `bare shows off (got ${JSON.stringify(r.notifications)})`);
+	await inst.commands.get("zai-reserve").handler("0", ctx);
+	ok(!existsSync(zaiStateFile), "0 is rejected (use off) and persists nothing");
+	ok(r.notifications.some((n) => /positive number of credits.*zai-reserve off/.test(n.message)), `0 tells user to use off (got ${JSON.stringify(r.notifications)})`);
 	await inst.commands.get("zai-reserve").handler("bogus", ctx);
 	ok(!existsSync(zaiStateFile), "invalid arg persists nothing");
-	ok(r.notifications.some((n) => /credit reserve is off/.test(n.message)), `invalid arg shows state (got ${JSON.stringify(r.notifications)})`);
+	ok(r.notifications.some((n) => /credit reserve: off/.test(n.message)), `invalid arg shows state (got ${JSON.stringify(r.notifications)})`);
 
-	// Set 500: persisted, footer shows a dim reserve tag, notice explains.
+	// Set 500: persisted, soft by default, footer shows a dim reserve tag.
 	r.notifications.length = 0;
 	await inst.commands.get("zai-reserve").handler("500", ctx);
-	ok(JSON.parse(readFileSync(zaiStateFile, "utf8")).reserveCredits === 500, "reserve persisted");
-	ok(r.notifications.some((n) => /credit reserve 500 credits/.test(n.message)), `set notice (got ${JSON.stringify(r.notifications)})`);
+	let saved = JSON.parse(readFileSync(zaiStateFile, "utf8"));
+	ok(saved.weeklyCredits === 500 && saved.mode === "soft", `reserve persisted as weekly 500 soft (got ${JSON.stringify(saved)})`);
+	ok(r.notifications.some((n) => /reserve set to 500 credits \(soft stop\)/.test(n.message)), `set notice names soft mode (got ${JSON.stringify(r.notifications)})`);
 	let last = r.statuses[r.statuses.length - 1];
 	ok(last && /<dim>reserve 500<\/>/.test(last.text), `footer shows dim reserve tag (got ${JSON.stringify(last)})`);
 
-	// off clears the tag and persists 0.
+	// Mode commands: `hard` changes the mode, keeps the floor; `hard 700` sets both; `700 soft` sets both.
+	await inst.commands.get("zai-reserve").handler("hard", ctx);
+	saved = JSON.parse(readFileSync(zaiStateFile, "utf8"));
+	ok(saved.weeklyCredits === 500 && saved.mode === "hard", `bare hard switches mode, keeps floor (got ${JSON.stringify(saved)})`);
+	await inst.commands.get("zai-reserve").handler("hard 700", ctx);
+	saved = JSON.parse(readFileSync(zaiStateFile, "utf8"));
+	ok(saved.weeklyCredits === 700 && saved.mode === "hard", `hard 700 sets floor + mode (got ${JSON.stringify(saved)})`);
+	await inst.commands.get("zai-reserve").handler("600 soft", ctx);
+	saved = JSON.parse(readFileSync(zaiStateFile, "utf8"));
+	ok(saved.weeklyCredits === 600 && saved.mode === "soft", `600 soft sets floor + mode (got ${JSON.stringify(saved)})`);
+
+	// off disables and removes the tag.
 	await inst.commands.get("zai-reserve").handler("off", ctx);
-	ok(JSON.parse(readFileSync(zaiStateFile, "utf8")).reserveCredits === 0, "off persisted");
+	saved = JSON.parse(readFileSync(zaiStateFile, "utf8"));
+	ok(saved.weeklyCredits === 0, "off persisted");
 	last = r.statuses[r.statuses.length - 1];
 	ok(last && !/reserve/.test(last.text), `footer tag gone when off (got ${JSON.stringify(last)})`);
 
-	// State file loaded on startup: 700 shows in footer from the first render.
-	writeFileSync(zaiStateFile, JSON.stringify({ reserveCredits: 700 }) + "\n");
+	// State file loaded on startup: weekly 700 shows in footer from the first render.
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 700, mode: "soft" }) + "\n");
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
@@ -1158,29 +1178,43 @@ await group("/zai-reserve command + footer tag", async () => {
 	rmSync(zaiStateFile, { force: true });
 });
 
-// ─── 13. soft stop: new prompt refused below the floor ───────────────────────
+// ─── 13. soft stop: new prompt refused below weekly floor; current run allowed ─
 await group("zai credit reserve soft stop", async () => {
-	writeFileSync(zaiStateFile, JSON.stringify({ reserveCredits: 500 }) + "\n");
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 500, mode: "soft" }) + "\n");
 	const inputEvent = { text: "hello", images: undefined, source: "interactive" };
+	const weekly = (remaining) => creditLimit(remaining, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 });
+	const five = (remaining) => creditLimit(remaining, 3 * 3600 * 1000, { cap: 12000 });
 
-	// Below floor: input is handled (no run starts), warning notice, footer tag warning-colored.
+	// Weekly below floor: input handled, warning notice, footer tag warning-colored.
 	let inst = fakePi();
 	ext(inst.pi);
 	let r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
-	globalThis.fetch = fetchRouter({ zaiLimits: [creditLimit(400, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(5000), weekly(400)] });
 	await inst.fire("session_start", {}, r.ctx);
 	await new Promise((res) => setTimeout(res, 20));
 	let last = r.statuses[r.statuses.length - 1];
 	ok(last && /<warning>reserve 500<\/>/.test(last.text), `hit reserve tag is warning-colored (got ${JSON.stringify(last)})`);
 	let results = await inst.fireRet("input", inputEvent, r.ctx);
 	ok(results.some((x) => x?.action === "handled"), `soft stop handles the prompt (got ${JSON.stringify(results)})`);
-	ok(r.notifications.some((n) => /credit reserve reached: 5h window has 400 credits left/.test(n.message) && n.level === "warning"), `soft stop warns with remaining credits (got ${JSON.stringify(r.notifications)})`);
+	ok(r.notifications.some((n) => /credit reserve reached: weekly window has 400 credits left/.test(n.message) && n.level === "warning"), `soft stop warns with weekly remaining (got ${JSON.stringify(r.notifications)})`);
 
-	// Above floor: input passes, status shows dim reserve tag.
+	// 5h below floor but weekly above: reserve ignores 5h — prompt passes.
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
-	globalThis.fetch = fetchRouter({ zaiLimits: [creditLimit(600, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(100), weekly(3000)] });
+	await inst.fire("session_start", {}, r.ctx);
+	await new Promise((res) => setTimeout(res, 20));
+	last = r.statuses[r.statuses.length - 1];
+	ok(last && /<dim>reserve 500<\/>/.test(last.text), `5h-only low stays dim (got ${JSON.stringify(last)})`);
+	results = await inst.fireRet("input", inputEvent, r.ctx);
+	ok(!results.some((x) => x?.action === "handled"), `5h low does not block (got ${JSON.stringify(results)})`);
+
+	// Weekly above floor: input passes, status shows dim reserve tag.
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(5000), weekly(600)] });
 	await inst.fire("session_start", {}, r.ctx);
 	await new Promise((res) => setTimeout(res, 20));
 	last = r.statuses[r.statuses.length - 1];
@@ -1188,19 +1222,29 @@ await group("zai credit reserve soft stop", async () => {
 	results = await inst.fireRet("input", inputEvent, r.ctx);
 	ok(!results.some((x) => x?.action === "handled"), `above floor passes the prompt (got ${JSON.stringify(results)})`);
 
-	// Reserve off: quota at 0 does not block.
-	writeFileSync(zaiStateFile, JSON.stringify({ reserveCredits: 0 }) + "\n");
+	// Soft mode: in-flight request is NOT aborted even when weekly is below floor.
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
-	globalThis.fetch = fetchRouter({ zaiLimits: [creditLimit(0, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(5000), weekly(400)] });
+	await inst.fire("session_start", {}, r.ctx);
+	await new Promise((res) => setTimeout(res, 20));
+	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
+	ok(r.aborts() === 0, "soft mode leaves the current run alone");
+
+	// Reserve off: weekly at 0 does not block.
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 0, mode: "soft" }) + "\n");
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(0), weekly(0)] });
 	await inst.fire("session_start", {}, r.ctx);
 	await new Promise((res) => setTimeout(res, 20));
 	results = await inst.fireRet("input", inputEvent, r.ctx);
 	ok(!results.some((x) => x?.action === "handled"), "reserve off: prompt passes");
 
-	// Non-zai active model: reserve does not touch it even with zai credits low.
-	writeFileSync(zaiStateFile, JSON.stringify({ reserveCredits: 500 }) + "\n");
+	// Non-zai active model: reserve does not touch it.
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 500, mode: "hard" }) + "\n");
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("kimi-coding", "k3");
@@ -1214,49 +1258,60 @@ await group("zai credit reserve soft stop", async () => {
 
 // ─── 14. hard stop: in-flight request aborted before provider send ───────────
 await group("zai credit reserve hard stop", async () => {
-	writeFileSync(zaiStateFile, JSON.stringify({ reserveCredits: 500 }) + "\n");
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 500, mode: "hard" }) + "\n");
+	const weekly = (remaining) => creditLimit(remaining, 4 * 86400 * 1000, { unit: 6, number: 1, cap: 60000 });
+	const five = (remaining) => creditLimit(remaining, 3 * 3600 * 1000, { cap: 12000 });
 
-	// Below floor: before_provider_request aborts and warns.
+	// Weekly below floor: before_provider_request aborts and warns; input also blocked.
 	let inst = fakePi();
 	ext(inst.pi);
 	let r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
-	globalThis.fetch = fetchRouter({ zaiLimits: [creditLimit(400, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(5000), weekly(400)] });
 	await inst.fire("session_start", {}, r.ctx);
 	await new Promise((res) => setTimeout(res, 20));
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
 	ok(r.aborts() === 1, `hard stop aborts the request (got ${r.aborts()})`);
 	ok(r.notifications.some((n) => /credit reserve reached/.test(n.message) && n.level === "warning"), "hard stop warns");
 
+	// 5h below floor but weekly high: hard mode ignores 5h.
+	inst = fakePi();
+	ext(inst.pi);
+	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(100), weekly(3000)] });
+	await inst.fire("session_start", {}, r.ctx);
+	await new Promise((res) => setTimeout(res, 20));
+	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
+	ok(r.aborts() === 0, "5h low does not abort");
+
 	// Above floor: no abort.
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
-	globalThis.fetch = fetchRouter({ zaiLimits: [creditLimit(600, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(5000), weekly(600)] });
 	await inst.fire("session_start", {}, r.ctx);
 	await new Promise((res) => setTimeout(res, 20));
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
 	ok(r.aborts() === 0, "above floor: no abort");
 
-	// Crossing the floor mid-run: check starts above, turn_end refreshes quota
-	// to below, next provider request is aborted.
+	// Crossing the floor mid-run: starts above, turn_end refreshes quota below,
+	// next provider request is aborted.
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
 	const qf = { usages: 0, me: 0, zai: 0 };
-	globalThis.fetch = fetchRouter({ counters: qf, zaiLimits: [creditLimit(600, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ counters: qf, zaiLimits: [five(5000), weekly(600)] });
 	await inst.fire("session_start", {}, r.ctx);
 	await new Promise((res) => setTimeout(res, 20));
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
 	ok(r.aborts() === 0, "mid-run crossing: first request allowed");
 	const before = qf.zai;
-	globalThis.fetch = fetchRouter({ counters: qf, zaiLimits: [creditLimit(450, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ counters: qf, zaiLimits: [five(5000), weekly(450)] });
 	await inst.fire("turn_end", {}, r.ctx);
 	ok(qf.zai === before + 1, `turn_end refreshes quota (got ${qf.zai}, want ${before + 1})`);
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
 	ok(r.aborts() === 1, `mid-run crossing: second request aborted (got ${r.aborts()})`);
 
 	// Non-zai model: never aborts.
-	writeFileSync(zaiStateFile, JSON.stringify({ reserveCredits: 500 }) + "\n");
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("kimi-coding", "k3");
@@ -1266,12 +1321,12 @@ await group("zai credit reserve hard stop", async () => {
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);
 	ok(r.aborts() === 0, "non-zai model: no abort");
 
-	// Reserve off: below-zero quota never aborts.
-	writeFileSync(zaiStateFile, JSON.stringify({ reserveCredits: 0 }) + "\n");
+	// Reserve off: below-zero weekly never aborts.
+	writeFileSync(zaiStateFile, JSON.stringify({ weeklyCredits: 0, mode: "hard" }) + "\n");
 	inst = fakePi();
 	ext(inst.pi);
 	r = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
-	globalThis.fetch = fetchRouter({ zaiLimits: [creditLimit(0, 3 * 3600 * 1000)] });
+	globalThis.fetch = fetchRouter({ zaiLimits: [five(0), weekly(0)] });
 	await inst.fire("session_start", {}, r.ctx);
 	await new Promise((res) => setTimeout(res, 20));
 	await inst.fireRet("before_provider_request", { payload: {} }, r.ctx);

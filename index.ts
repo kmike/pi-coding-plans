@@ -71,10 +71,10 @@ export default function (pi: ExtensionAPI) {
 	const kimiAuto = createKimiAuto(pi, { renderStatus: (ctx) => render(ctx) });
 
 	// z.ai credit reserve owns the /zai-reserve setting and its soft/hard-stop
-	// gates; the adapter reads reserveCredits() for the footer tag, and the
+	// gates; the adapter reads weeklyCredits() for the footer tag, and the
 	// module reads the z.ai quota cache and calls refresh() defined below.
 	let zaiReserve: ReturnType<typeof createZaiReserve>;
-	const zaiAdapter = createZaiAdapter(() => zaiReserve.reserveCredits());
+	const zaiAdapter = createZaiAdapter(() => zaiReserve.weeklyCredits());
 	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), openrouterAdapter];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
 	const state = new Map<PlanAdapter<any>, AdapterState>(

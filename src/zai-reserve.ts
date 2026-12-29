@@ -1,22 +1,23 @@
 /**
- * z.ai credit reserve — keep credits back for the z.ai MCP tools.
+ * z.ai credit reserve — keep weekly credits back for the z.ai MCP tools.
  *
  * V3 plans share one credit pool between model usage and MCP tool calls
  * (web search, web fetch, zread); both draw from the 5-hour and weekly
  * CREDIT_LIMIT windows. Each MCP call costs 1.2 credits at the current
- * multipliers. With a reserve floor configured, stop spending credits on the
- * z.ai *model* while leaving the web tools callable:
+ * multipliers. With a weekly reserve floor configured, stop spending credits
+ * on the z.ai *model* while leaving the web tools callable:
  *
- * - Soft stop: a new prompt on the z.ai model is refused once any credit
+ * - Soft stop: a new prompt on the z.ai model is refused once the weekly
  *   window has <= reserve credits left. The current run is left alone.
- * - Hard stop: a request already in the run is aborted before it reaches the
- *   provider if the quota has crossed the floor since the run started (for
- *   example after a tool-call turn, or when another client spent the credits).
+ * - Hard stop: same as soft, and a request already in the run is aborted
+ *   before it reaches the provider if the weekly quota has crossed the floor
+ *   since the run started (for example after a tool-call turn, or when another
+ *   client spent the credits).
  *
- * The threshold is in absolute credits and applies to every CREDIT_LIMIT
- * window — the tightest window decides, because a tool call needs room in both
- * the 5-hour and weekly limits. Legacy token-window plans (TOKENS_LIMIT) have
- * no credit balance and are unaffected.
+ * Only the weekly window is reserved: the 5-hour window resets too often to
+ * reserve against (a floor there would block most of the working day), and
+ * weekly credits are the budget that actually runs out. Legacy token-window
+ * plans (TOKENS_LIMIT) have no credit balance and are unaffected.
  *
  * State lives in ~/.pi/agent/zai-state.json (like kimi-auto), not next to the
  * extension, which pi resets on package updates. ZAI_STATE_FILE and
@@ -73,8 +74,12 @@ export function creditRemaining(l: ZaiLimit): number | undefined {
 	return undefined;
 }
 
+/** True for a weekly CREDIT_LIMIT row with a readable credit balance. */
+export function isWeeklyCreditLimit(l: ZaiLimit): boolean {
+	return zaiWindowHours(l) === 168 && creditRemaining(l) !== undefined;
+}
+
 export interface ReserveHit {
-	/** Tightest window below the reserve. */
 	windowLabel: string;
 	remaining: number;
 	reserve: number;
@@ -83,16 +88,17 @@ export interface ReserveHit {
 }
 
 /**
- * Return the tightest credit window at or below the reserve floor, or
- * undefined when no window has crossed it (or the plan has no credit rows).
- * Pure: pass `reserveCredits <= 0` to disable.
+ * Return the weekly credit window when it is at or below the reserve floor,
+ * or undefined when it has not crossed it (or the plan has no weekly credit
+ * row). Pure: pass `reserveCredits <= 0` to disable.
  */
 export function reserveHit(quota: ZaiQuota | undefined, reserveCredits: number): ReserveHit | undefined {
 	if (!(reserveCredits > 0) || !quota) return undefined;
 	let hit: ReserveHit | undefined;
 	for (const l of quota.limits ?? []) {
-		const remaining = creditRemaining(l);
-		if (remaining === undefined || remaining > reserveCredits) continue;
+		if (!isWeeklyCreditLimit(l)) continue;
+		const remaining = creditRemaining(l)!;
+		if (remaining > reserveCredits) continue;
 		if (!hit || remaining < hit.remaining) {
 			hit = {
 				windowLabel: zaiWindowLabel(l),
@@ -106,20 +112,24 @@ export function reserveHit(quota: ZaiQuota | undefined, reserveCredits: number):
 }
 
 // --- persisted setting -------------------------------------------------------
+type ReserveMode = "soft" | "hard";
+
 interface ReserveState {
-	reserveCredits: number;
+	weeklyCredits: number;
+	mode: ReserveMode;
 }
 
 function loadState(): ReserveState {
 	try {
 		const json = JSON.parse(readFileSync(STATE_FILE, "utf8"));
-		if (typeof json?.reserveCredits === "number" && Number.isFinite(json.reserveCredits) && json.reserveCredits >= 0) {
-			return { reserveCredits: json.reserveCredits };
+		const credits = json?.weeklyCredits;
+		if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0) {
+			return { weeklyCredits: credits, mode: json?.mode === "hard" ? "hard" : "soft" };
 		}
 	} catch {
 		/* missing/corrupt → default off */
 	}
-	return { reserveCredits: 0 };
+	return { weeklyCredits: 0, mode: "soft" };
 }
 
 function saveState(s: ReserveState): void {
@@ -143,8 +153,8 @@ export interface ZaiReserveDeps {
 }
 
 export interface ZaiReserve {
-	/** Current floor in credits; 0 means off. Read at render time. */
-	reserveCredits(): number;
+	/** Current weekly floor in credits; 0 means off. Read at render time. */
+	weeklyCredits(): number;
 }
 
 function fmtCredits(n: number): string {
@@ -154,12 +164,19 @@ function fmtCredits(n: number): string {
 function stopMessage(hit: ReserveHit): string {
 	const r = resetIn(hit.nextResetTime - Date.now());
 	const resetTag = r ? (r === "now" ? ", resets now" : `, resets in ${r}`) : "";
-	return `z.ai credit reserve reached: ${hit.windowLabel} window has ${fmtCredits(hit.remaining)} credits left (reserve ${fmtCredits(hit.reserve)}${resetTag}). Switch model or raise /zai-reserve; web tools stay available.`;
+	return `z.ai credit reserve reached: weekly window has ${fmtCredits(hit.remaining)} credits left (reserve ${fmtCredits(hit.reserve)}${resetTag}). Switch model or raise /zai-reserve; web tools stay available.`;
 }
 
+const USAGE = "/zai-reserve <credits> [soft|hard] | /zai-reserve soft|hard [credits] | /zai-reserve off";
+
 export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiReserve {
-	let reserveCredits = loadState().reserveCredits;
-	const persist = () => saveState({ reserveCredits });
+	let state = loadState();
+	const persist = () => saveState(state);
+
+	function statusLine(): string {
+		if (state.weeklyCredits <= 0) return "off";
+		return `weekly ${fmtCredits(state.weeklyCredits)} credits (${state.mode} stop)`;
+	}
 
 	function isZai(ctx: any): boolean {
 		return ctx.model?.provider === PROVIDER;
@@ -167,12 +184,18 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 
 	/** Evaluate the reserve after making sure the quota cache is reasonably fresh. */
 	async function hitNow(ctx: any): Promise<ReserveHit | undefined> {
-		if (!(reserveCredits > 0) || !isZai(ctx)) return undefined;
+		if (!(state.weeklyCredits > 0) || !isZai(ctx)) return undefined;
 		const fetchedAt = deps.getFetchedAt();
 		if (!deps.getQuota() || fetchedAt === undefined || Date.now() - fetchedAt >= FRESH_MS) {
 			await deps.refreshQuota(ctx);
 		}
-		return reserveHit(deps.getQuota(), reserveCredits);
+		return reserveHit(deps.getQuota(), state.weeklyCredits);
+	}
+
+	/** Parse a positive credit amount; 0/negative/NaN are invalid (use `off`). */
+	function parseCredits(token: string): number | undefined {
+		const n = Number(token);
+		return Number.isFinite(n) && n > 0 ? n : undefined;
 	}
 
 	// Command is registered lazily once a z.ai key is resolvable — same reason
@@ -186,32 +209,64 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 		if (!key) return;
 		commandRegistered = true;
 		pi.registerCommand("zai-reserve", {
-			description: "z.ai credit reserve (stop z.ai model below a credit floor): /zai-reserve [credits|off]",
+			description: `z.ai weekly credit reserve (soft/hard stop): ${USAGE}`,
 			handler: async (args, ctx) => {
-				const a = (args ?? "").trim().toLowerCase();
-				if (a === "") {
-					const cur = reserveCredits > 0 ? `${fmtCredits(reserveCredits)} credits` : "off";
-					ctx.ui.notify(`z.ai credit reserve: ${cur} — /zai-reserve <credits>|off`, "info");
+				const tokens = (args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+
+				if (tokens.length === 0) {
+					ctx.ui.notify(`z.ai weekly credit reserve: ${statusLine()} — ${USAGE}`, "info");
 					return;
 				}
-				if (a === "off" || a === "0") {
-					reserveCredits = 0;
+				if (tokens.length === 1 && tokens[0] === "off") {
+					state = { weeklyCredits: 0, mode: state.mode };
 					persist();
 					deps.renderStatus(ctx);
 					ctx.ui.notify("z.ai credit reserve off", "info");
 					return;
 				}
-				const n = Number(a);
-				if (!Number.isFinite(n) || n < 0) {
-					const cur = reserveCredits > 0 ? `${fmtCredits(reserveCredits)} credits` : "off";
-					ctx.ui.notify(`z.ai credit reserve is ${cur} — /zai-reserve <credits>|off`, "info");
+
+				// One token: a credit amount (keep current mode) or a mode (keep floor).
+				if (tokens.length === 1 && (tokens[0] === "soft" || tokens[0] === "hard")) {
+					state = { weeklyCredits: state.weeklyCredits, mode: tokens[0] };
+					persist();
+					deps.renderStatus(ctx);
+					const note = state.weeklyCredits > 0 ? "" : " (reserve is off; set credits to enable)";
+					ctx.ui.notify(`z.ai credit reserve mode: ${state.mode} stop — ${statusLine()}${note}`, "info");
 					return;
 				}
-				reserveCredits = n;
+
+				// One or two tokens: credits with an optional mode (either order).
+				let credits: number | undefined;
+				let mode: ReserveMode | undefined;
+				for (const t of tokens) {
+					if (t === "soft" || t === "hard") {
+						if (mode !== undefined) { mode = undefined; credits = undefined; break; }
+						mode = t;
+					} else if (credits === undefined) {
+						credits = parseCredits(t);
+						if (credits === undefined) break;
+					} else {
+						credits = undefined;
+						break;
+					}
+				}
+				if (credits === undefined || tokens.length > 2) {
+					if (tokens.length > 1 || Number.isFinite(Number(tokens[0]))) {
+						ctx.ui.notify(`Reserve must be a positive number of credits; use /zai-reserve off to disable — ${USAGE}`, "info");
+					} else {
+						ctx.ui.notify(`z.ai weekly credit reserve: ${statusLine()} — ${USAGE}`, "info");
+					}
+					return;
+				}
+				state = { weeklyCredits: credits, mode: mode ?? state.mode };
 				persist();
 				deps.renderStatus(ctx);
+				const behaviour =
+					state.mode === "hard"
+						? "new z.ai prompts stop and in-flight z.ai requests abort"
+						: "new z.ai prompts stop";
 				ctx.ui.notify(
-					`z.ai credit reserve ${fmtCredits(n)} credits: new z.ai turns and in-flight z.ai requests stop below ${fmtCredits(n)} credits left; web tools stay available. /zai-reserve off to disable`,
+					`z.ai weekly credit reserve set to ${fmtCredits(credits)} credits (${state.mode} stop): ${behaviour} below ${fmtCredits(credits)} weekly credits left; web tools stay available. /zai-reserve off to disable`,
 					"info",
 				);
 			},
@@ -222,7 +277,8 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 		await registerCommandIfKeyPresent(ctx);
 	});
 
-	// Soft stop: refuse a new prompt on the z.ai model while the reserve is hit.
+	// Soft stop (both modes): refuse a new prompt on the z.ai model while the
+	// weekly reserve is hit.
 	pi.on("input", async (_event, ctx) => {
 		const hit = await hitNow(ctx);
 		if (!hit) return;
@@ -231,9 +287,10 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 	});
 
 	// Hard stop: abort an in-flight z.ai request before it reaches the provider.
-	// ctx.abort() flips the run's AbortSignal synchronous before the provider
+	// ctx.abort() flips the run's AbortSignal synchronously before the provider
 	// stream sends the request, so no credits are spent on this turn.
 	pi.on("before_provider_request", async (_event, ctx) => {
+		if (state.mode !== "hard") return; // soft stop lets the current run finish
 		const hit = await hitNow(ctx);
 		if (!hit) return;
 		ctx.ui.notify(stopMessage(hit), "warning");
@@ -241,11 +298,11 @@ export function createZaiReserve(pi: ExtensionAPI, deps: ZaiReserveDeps): ZaiRes
 	});
 
 	// Refresh after each turn so the next request's hard-stop check has current
-	// quota (the agent loop may issue several model requests in one run).
+	// weekly quota (the agent loop may issue several model requests in one run).
 	pi.on("turn_end", async (_event, ctx) => {
-		if (!(reserveCredits > 0) || !isZai(ctx)) return;
+		if (!(state.weeklyCredits > 0) || !isZai(ctx)) return;
 		await deps.refreshQuota(ctx);
 	});
 
-	return { reserveCredits: () => reserveCredits };
+	return { weeklyCredits: () => state.weeklyCredits };
 }

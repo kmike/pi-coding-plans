@@ -20,7 +20,7 @@
 
 import { windowPart } from "../format";
 import type { PlanAdapter } from "../types";
-import { creditRemaining, reserveHit, zaiWindowHours } from "../zai-reserve";
+import { isWeeklyCreditLimit, reserveHit, zaiWindowHours } from "../zai-reserve";
 
 // --- GLM Coding Plan peak hours (plan-agnostic window indicator) -------------
 // During Mon–Fri 14:00–18:00 Singapore Standard Time (UTC+8) GLM Coding Plan
@@ -118,7 +118,7 @@ export function createZaiAdapter(getReserveCredits: () => number = () => 0): Pla
 			// rate number — the multiplier is plan-dependent and not API-exposed.
 			if (isPeakHours(new Date())) parts.push(theme.fg("warning", "peak"));
 			const reserve = getReserveCredits();
-			if (reserve > 0 && cached.limits.some((l) => creditRemaining(l) !== undefined)) {
+			if (reserve > 0 && cached.limits.some(isWeeklyCreditLimit)) {
 				const hit = reserveHit(cached, reserve);
 				parts.push(theme.fg(hit ? "warning" : "dim", `reserve ${Math.round(reserve)}`));
 			}
