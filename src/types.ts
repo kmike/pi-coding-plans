@@ -1,9 +1,10 @@
 /**
- * A coding-plan adapter: knows how to fetch one plan's usage and render it as
- * footer row parts. The runtime in index.ts owns the lifecycle (activation,
- * polling, stale-ctx guards) — an adapter is just these four members.
+ * A usage adapter: knows how to fetch one provider's quota or balance and
+ * render it as footer row parts. The runtime in index.ts owns the lifecycle
+ * (activation, polling, stale-ctx guards) — an adapter is just these four
+ * members.
  *
- * Adding support for another coding plan = a new adapter module in
+ * Adding support for another provider = a new adapter module in
  * src/adapters/ implementing this interface + one line in index.ts.
  */
 export interface PlanAdapter<C> {
