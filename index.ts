@@ -3,9 +3,9 @@
  *
  * One extension, one status key, one active plan at a time: the footer row
  * shows the plan whose provider matches the active model (currently: z.ai GLM
- * Coding Plan, Kimi Code, OpenRouter, Vercel Token Pass). Since activation is
- * keyed on the single active provider (and, for Token Pass, the active model),
- * exactly one adapter renders at any moment. Plans whose provider isn't active
+ * Coding Plan, Kimi Code, OpenCode Go, OpenRouter, Vercel Token Pass). Since
+ * activation is keyed on the single active provider (and, for Token Pass, the
+ * active model), exactly one adapter renders at any moment. Plans whose provider isn't active
  * — or which have no API key configured — are fully inert: nothing to
  * configure, nothing to disable.
  *
@@ -32,6 +32,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { zaiAdapter } from "./src/adapters/zai";
 import { createKimiAdapter } from "./src/adapters/kimi";
+import { opencodeGoAdapter } from "./src/adapters/opencode-go";
 import { vercelAdapter } from "./src/adapters/vercel";
 import { openrouterAdapter } from "./src/adapters/openrouter";
 import { createKimiAuto } from "./src/kimi-auto";
@@ -67,7 +68,7 @@ export default function (pi: ExtensionAPI) {
 	// the same render.
 	const kimiAuto = createKimiAuto(pi, { renderStatus: (ctx) => render(ctx) });
 
-	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), openrouterAdapter, vercelAdapter];
+	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), opencodeGoAdapter, openrouterAdapter, vercelAdapter];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
 	const state = new Map<PlanAdapter<any>, AdapterState>(
 		adapters.map((a) => [a, { cached: undefined, lastError: undefined, fetchedAt: undefined, silent: false, loading: false }]),
