@@ -26,13 +26,18 @@
  * Kimi auto model switching (k3-256k ↔ k3) — escalate to 1M instead of
  * compacting, downgrade fresh sessions back to 256K, /kimi-auto toggle — is
  * a self-contained feature module: see src/kimi-auto.ts.
+ *
+ * z.ai credit reserve — soft/hard-stop z.ai model usage below a credit floor,
+ * leaving the z.ai MCP web tools callable — is another self-contained module:
+ * see src/zai-reserve.ts.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { zaiAdapter } from "./src/adapters/zai";
+import { createZaiAdapter } from "./src/adapters/zai";
 import { createKimiAdapter } from "./src/adapters/kimi";
 import { openrouterAdapter } from "./src/adapters/openrouter";
 import { createKimiAuto } from "./src/kimi-auto";
+import { createZaiReserve } from "./src/zai-reserve";
 import type { PlanAdapter } from "./src/types";
 
 const STATUS_KEY = "coding-plans";
@@ -65,11 +70,22 @@ export default function (pi: ExtensionAPI) {
 	// the same render.
 	const kimiAuto = createKimiAuto(pi, { renderStatus: (ctx) => render(ctx) });
 
+	// z.ai credit reserve owns the /zai-reserve setting and its soft/hard-stop
+	// gates; the adapter reads reserveCredits() for the footer tag, and the
+	// module reads the z.ai quota cache and calls refresh() defined below.
+	let zaiReserve: ReturnType<typeof createZaiReserve>;
+	const zaiAdapter = createZaiAdapter(() => zaiReserve.reserveCredits());
 	const adapters: PlanAdapter<any>[] = [zaiAdapter, createKimiAdapter(kimiAuto.isOn), openrouterAdapter];
 	const byProvider = new Map(adapters.map((a) => [a.provider, a]));
 	const state = new Map<PlanAdapter<any>, AdapterState>(
 		adapters.map((a) => [a, { cached: undefined, lastError: undefined, fetchedAt: undefined, silent: false, loading: false }]),
 	);
+	zaiReserve = createZaiReserve(pi, {
+		getQuota: () => state.get(zaiAdapter)?.cached,
+		getFetchedAt: () => state.get(zaiAdapter)?.fetchedAt,
+		refreshQuota: async (ctx) => { await refresh(ctx); },
+		renderStatus: (ctx) => render(ctx),
+	});
 
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let debounce: ReturnType<typeof setTimeout> | undefined;

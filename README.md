@@ -33,6 +33,23 @@ Kimi's k3 and k3-256k are the same model with different context windows (1M vs 2
 
 Toggle with `/kimi-auto [on|off]`; the dim `auto` tag in the footer shows the current state.
 
+## z.ai credit reserve
+
+On V3 plans, model usage and MCP tools (web search, web fetch, zread) share the
+same 5-hour and weekly credit windows — an MCP call costs 1.2 credits at the
+current multipliers. `/zai-reserve <credits>` keeps a floor of credits for the
+tools:
+
+- **soft stop** — a new prompt on the z.ai model is refused once any credit
+  window has that many credits left or fewer;
+- **hard stop** — an in-flight request is aborted before it reaches the
+  provider if the quota crosses the floor during a run.
+
+The dim `reserve N` tag in the footer shows the floor and turns warning-colored
+when hit. Web tools stay callable, so switch to another model to keep coding.
+`/zai-reserve off` disables the reserve; `/zai-reserve` shows the current
+setting. Legacy token-window plans are unaffected.
+
 ## Install
 
 ```bash
