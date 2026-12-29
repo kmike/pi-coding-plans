@@ -445,14 +445,81 @@ await group("zai plan generation tag", async () => {
 	});
 	ok(last && /zai Pro V3/.test(last.text) && !/V1/.test(last.text), `picks valid subscription version (got ${JSON.stringify(last)})`);
 
-	// Subscription failure: usage still renders; V3 is inferred from CREDIT_LIMIT.
+	// Migration can leave a future VALID plan before the current one in the list.
+	last = await renderZai({
+		zaiSubs: { success: true, code: 200, data: [
+			{ status: "VALID", version: "V3", inCurrentPeriod: false },
+			{ status: "VALID", version: "V2", inCurrentPeriod: true },
+		] },
+	});
+	ok(last && /zai Pro V2/.test(last.text) && !/V3/.test(last.text), `prefers the current-period subscription (got ${JSON.stringify(last)})`);
+
+	// Multiple current plans with conflicting generations are ambiguous.
+	last = await renderZai({
+		zaiSubs: { success: true, code: 200, data: [
+			{ status: "VALID", version: "V1", inCurrentPeriod: true },
+			{ status: "VALID", version: "V3", inCurrentPeriod: true },
+		] },
+	});
+	ok(last && /42%/.test(last.text) && !/zai Pro V/.test(last.text), `conflicting current subscriptions show no version (got ${JSON.stringify(last)})`);
+
+	// Nor is a future-only or unmarked overlapping list enough to identify the plan.
+	last = await renderZai({
+		zaiSubs: { success: true, code: 200, data: [
+			{ status: "VALID", version: "V3", inCurrentPeriod: false },
+		] },
+	});
+	ok(last && !/zai Pro V/.test(last.text), `future-only subscription shows no version (got ${JSON.stringify(last)})`);
+	last = await renderZai({
+		zaiSubs: { success: true, code: 200, data: [
+			{ status: "VALID", version: "V1" },
+			{ status: "VALID", version: "V3" },
+		] },
+	});
+	ok(last && !/zai Pro V/.test(last.text), `overlapping subscriptions without current markers show no version (got ${JSON.stringify(last)})`);
+
+	// Subscription failure: usage still renders; no exact version is inferred.
 	last = await renderZai({ subFails: true, zaiLimits: [tokenLimit(42, 3 * 3600 * 1000, "CREDIT_LIMIT")] });
-	ok(last && /42%/.test(last.text) && /zai Pro V3/.test(last.text), `subscription failure falls back to V3 from credits (got ${JSON.stringify(last)})`);
+	ok(last && /42%/.test(last.text) && !/zai Pro V/.test(last.text), `credit windows do not guess V3 after subscription failure (got ${JSON.stringify(last)})`);
 	ok(last && !/HTTP/.test(last.text), `subscription failure shows no error (got ${JSON.stringify(last)})`);
 
 	// Subscription failure on legacy token windows: no guess between V1/V2.
 	last = await renderZai({ subFails: true });
 	ok(last && /42%/.test(last.text) && /zai Pro(?! V)/.test(last.text), `legacy without subscription shows no version (got ${JSON.stringify(last)})`);
+});
+
+// ─── 1d. subscription lookups are cached; failures are retried ───────────────
+await group("zai plan generation lookup cache", async () => {
+	const { ctx } = usageCtx("zai", "glm-5.2", { zaiKey: "KEY" });
+	const qf = { zai: 0, sub: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf, zaiSubs: zaiSubscription("V3") });
+
+	const first = await zaiMod.zaiAdapter.fetch(ctx, undefined);
+	ok(first?.version === "V3" && Number.isFinite(first?.versionCheckedAt), `initial lookup returns version and timestamp (got ${JSON.stringify(first)})`);
+	const second = await zaiMod.zaiAdapter.fetch(ctx, first);
+	ok(
+		qf.zai === 2 && qf.sub === 1 && second?.version === "V3" && second?.versionCheckedAt === first?.versionCheckedAt,
+		`fresh lookup is reused while quota refreshes (got ${JSON.stringify(qf)})`,
+	);
+
+	// Six minutes old is beyond the five-minute TTL.
+	const stale = { ...first, versionCheckedAt: (first?.versionCheckedAt ?? 0) - 6 * 60_000 };
+	const third = await zaiMod.zaiAdapter.fetch(ctx, stale);
+	ok(qf.zai === 3 && qf.sub === 2 && third?.version === "V3", `stale lookup is refreshed (got ${JSON.stringify(qf)})`);
+
+	globalThis.fetch = fetchRouter({ counters: qf, zaiSubs: zaiSubscription("V3"), subFails: true });
+	const failed = await zaiMod.zaiAdapter.fetch(ctx, {
+		...third,
+		versionCheckedAt: (third?.versionCheckedAt ?? 0) - 6 * 60_000,
+	});
+	ok(
+		failed && failed.version === undefined && failed.versionCheckedAt === undefined && qf.sub === 3,
+		`failed lookup omits the tag and is not cached (got ${JSON.stringify({ failed, qf })})`,
+	);
+
+	globalThis.fetch = fetchRouter({ counters: qf, zaiSubs: zaiSubscription("V2") });
+	const retried = await zaiMod.zaiAdapter.fetch(ctx, failed);
+	ok(qf.sub === 4 && retried?.version === "V2", `failed lookup is retried on the next refresh (got ${JSON.stringify({ retried, qf })})`);
 });
 
 // ─── 2. zai refresh on agent_end (debounced), not immediate ──────────────────
