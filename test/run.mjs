@@ -14,12 +14,13 @@
 //     setStatus calls — including the stale-ctx regression that used to crash
 //     the host with an unhandled rejection.
 //
-// No network is hit: the /api/monitor/usage/quota/limit (z.ai) and
-// /coding/v1/usages + /coding/v1/me (Kimi) responses are faked.
+// No network is hit: the /api/monitor/usage/quota/limit (z.ai),
+// /coding/v1/usages + /coding/v1/me (Kimi), and /api/v1/credits +
+// /api/v1/key (OpenRouter) responses are faked.
 
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
@@ -32,6 +33,13 @@ function findPiRoot() {
 	try {
 		const require = createRequire(import.meta.url);
 		return pathResolve(require.resolve("@earendil-works/pi-coding-agent/package.json"), "..");
+	} catch { /* fall through */ }
+	// pi's managed install keeps the current release under ~/.pi/agent/install.
+	try {
+		const installRoot = process.env.PI_MANAGED_INSTALL_ROOT || join(homedir(), ".pi", "agent", "install");
+		const version = readFileSync(join(installRoot, "current-version"), "utf8").trim();
+		const managed = join(installRoot, "releases", version, "node_modules", "@earendil-works", "pi-coding-agent");
+		if (version && existsSync(managed)) return managed;
 	} catch { /* fall through */ }
 	for (const guess of [
 		"/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent",
@@ -149,12 +157,13 @@ const fakePi = () => {
 // fresh one — already contains model_change + thinking_level_change meta
 // entries (sdk.js appends them at creation so they survive resume).
 const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
-	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined } = opts;
+	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined, openrouterKey = undefined } = opts;
 	const s = [];
 	const notifications = [];
 	const baseUrl =
 		provider === "kimi-coding" ? "https://api.kimi.com/coding"
 		: provider === "zai" ? "https://api.z.ai/api/coding/paas/v4"
+		: provider === "openrouter" ? "https://openrouter.ai/api/v1"
 		: "https://opencode.ai/zen/go/v1";
 	const ctx = {
 		ui: {
@@ -164,7 +173,8 @@ const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
 		},
 		hasUI: true,
 		modelRegistry: {
-			getApiKeyForProvider: async (p) => (p === "kimi-coding" ? kimiKey : p === "zai" ? zaiKey : undefined),
+			getApiKeyForProvider: async (p) =>
+				p === "kimi-coding" ? kimiKey : p === "zai" ? zaiKey : p === "openrouter" ? openrouterKey : undefined,
 			find: (p, id) =>
 				p === "kimi-coding" && id === "k3"
 					? { provider: p, id, contextWindow: 1048576 }
@@ -219,8 +229,16 @@ const tokenLimit = (pct, resetMsFromNow, type = "TOKENS_LIMIT", unit = 3, number
 });
 const zaiPayload = (limits, level = "pro") => ({ success: true, code: 200, data: { level, limits } });
 
-// Fetch router covering all three endpoints. counters: { usages, me, zai }.
-const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)], meFails = false } = {}) =>
+// Fetch router covering all endpoints. counters: { usages, me, zai, credits, key }.
+const fetchRouter = ({
+	counters,
+	kimi = kimiPayload(),
+	zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)],
+	meFails = false,
+	credits = { total_credits: 100.5, total_usage: 25.75 },
+	keyInfo = { limit: null, limit_remaining: null, effective_budget: null },
+	creditsStatus = 200,
+} = {}) =>
 	async (url) => {
 		const u = String(url);
 		if (u.endsWith("/coding/v1/usages")) {
@@ -236,6 +254,16 @@ const fetchRouter = ({ counters, kimi = kimiPayload(), zaiLimits = [tokenLimit(4
 		if (u.endsWith("/api/monitor/usage/quota/limit")) {
 			if (counters) counters.zai++;
 			return jsonResponse(zaiPayload(zaiLimits));
+		}
+		if (u.endsWith("/api/v1/credits")) {
+			if (counters) counters.credits++;
+			return creditsStatus === 200
+				? jsonResponse({ data: credits })
+				: { ok: false, status: creditsStatus, headers: new Headers(), text: async () => "" };
+		}
+		if (u.endsWith("/api/v1/key")) {
+			if (counters) counters.key++;
+			return jsonResponse({ data: keyInfo });
 		}
 		return { ok: false, status: 404, headers: new Headers(), text: async () => "" };
 	};
@@ -550,6 +578,105 @@ await group("kimi usage status survives a stale ctx", async () => {
 	await fire("agent_end", {}, fresh.ctx);
 	await new Promise((r) => setTimeout(r, 40)); // debounce (10ms) + fetch
 	ok(qf.usages === after + 1, `fetch path recovered after the halt (got ${qf.usages}, want ${after + 1})`);
+});
+
+// ═══ openrouter adapter ═════════════════════════════════════════════════════
+
+// ─── 6b. openrouter lifecycle: session_start shows, session_shutdown clears ──
+await group("openrouter credit balance lifecycle", async () => {
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("openrouter", "anthropic/claude-fable-5.2", { openrouterKey: "KEY" });
+	const qf = { usages: 0, me: 0, zai: 0, credits: 0, key: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.credits === 1 && qf.key === 1, `session_start fetches /credits and /key once (got ${JSON.stringify(qf)})`);
+	ok(qf.usages === 0 && qf.me === 0 && qf.zai === 0, `other endpoints untouched (got ${JSON.stringify(qf)})`);
+	const last = statuses[statuses.length - 1];
+	ok(last && last.key === "coding-plans" && /OpenRouter/.test(last.text), `renders "OpenRouter …" (got ${JSON.stringify(last)})`);
+	ok(last && last.text.includes("<success>$74.75</>"), `renders account remaining in dollars (got ${JSON.stringify(last)})`);
+	ok(last && last.text.startsWith("<dim>[</>") && last.text.endsWith("<dim>]\u00A0</>"), `wrapped in dim brackets + trailing NBSP (got ${JSON.stringify(last)})`);
+
+	const before = qf.credits;
+	statuses.length = 0;
+	await inst.fire("session_shutdown", {}, ctx);
+	const cleared = statuses[statuses.length - 1];
+	ok(cleared && cleared.key === "coding-plans" && cleared.text === undefined, `session_shutdown clears the status (got ${JSON.stringify(cleared)})`);
+	await new Promise((r) => setTimeout(r, 30));
+	ok(qf.credits === before, `no further fetch after shutdown (got ${qf.credits})`);
+
+	// No openrouter key: silent, no error line, no fetch.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("openrouter", "anthropic/claude-fable-5.2", { openrouterKey: null }));
+	qf.credits = 0;
+	qf.key = 0;
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.credits === 0 && qf.key === 0, `no openrouter key fetches nothing (got ${JSON.stringify(qf)})`);
+	const quiet = statuses[statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `no openrouter key shows nothing (got ${JSON.stringify(quiet)})`);
+});
+
+// ─── 6c. openrouter: key cap and /credits 403 fallback ─────────────────────
+await group("openrouter remaining respects key cap and /key fallback", async () => {
+	// The key's enforced budget is lower than the account balance: show the
+	// amount that actually blocks the next request, in the low-balance warning.
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("openrouter", "openai/gpt-5", { openrouterKey: "KEY" });
+	globalThis.fetch = fetchRouter({
+		keyInfo: { effective_budget: { remaining_usd: 3.25 }, limit_remaining: 9 },
+	});
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	let last = statuses[statuses.length - 1];
+	ok(last && last.text.includes("<warning>$3.25</>"), `lower key budget wins over account balance (got ${JSON.stringify(last)})`);
+	ok(last && !last.text.includes("$74.75"), `account balance hidden when a tighter cap applies (got ${JSON.stringify(last)})`);
+
+	// /credits 403 (key without account-level visibility): fall back to /key's
+	// limit_remaining.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("openrouter", "openai/gpt-5", { openrouterKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ creditsStatus: 403, keyInfo: { limit_remaining: 12.5 } });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && last.text.includes("<success>$12.50</>"), `falls back to key limit when /credits is forbidden (got ${JSON.stringify(last)})`);
+
+	// /credits 403 and no key budget: surface the error.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("openrouter", "openai/gpt-5", { openrouterKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ creditsStatus: 403 });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /OpenRouter HTTP 403/.test(last.text), `no balance source shows an error row (got ${JSON.stringify(last)})`);
+});
+
+// ─── 6d. openrouter: exhausted and negative balances ────────────────────────
+await group("openrouter credit balance edge values", async () => {
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("openrouter", "openai/gpt-5", { openrouterKey: "KEY" });
+	globalThis.fetch = fetchRouter({ credits: { total_credits: 50, total_usage: 50 } });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	let last = statuses[statuses.length - 1];
+	ok(last && last.text.includes("<error>$0.00</>"), `zero balance is red (got ${JSON.stringify(last)})`);
+
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("openrouter", "openai/gpt-5", { openrouterKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ credits: { total_credits: 50, total_usage: 51.2 } });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && last.text.includes("<error>-$1.20</>"), `negative balance is formatted as -$ (got ${JSON.stringify(last)})`);
 });
 
 // ═══ cross-plan ══════════════════════════════════════════════════════════════
