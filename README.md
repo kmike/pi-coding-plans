@@ -3,7 +3,7 @@
 Coding-plan usage and prepaid credit balances in [pi](https://github.com/earendil-works/pi)'s footer — keep an eye on your quota or balance while you work.
 
 ```
-[zai Pro 42% 3h · 11% 6d]
+[zai Pro V3 42% 3h · 11% 6d]
 [Kimi Allegretto · auto · 3% 45m · 1% 6d]
 [OpenCode Go 30% 3h · 50% 4d · 80% 20d]
 [Token Pass 20% 3h · 3% 30d]
@@ -20,7 +20,7 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 
 | pi provider | API key | What you see |
 |---|---|---|
-| `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly prompt quota, plan tier, `peak` tag during weekday peak hours |
+| `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly quota, plan tier and generation (V1/V2/V3), `peak` tag during weekday peak hours |
 | `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
 | `opencode-go` — OpenCode Go | `OPENCODE_API_KEY` | 5-hour, weekly and monthly allowance, `peak` tag on DeepSeek models during weekday peak hours (2× allowance multiplier) |
 | `vercel-ai-gateway` — Vercel Token Pass | `AI_GATEWAY_API_KEY` or `/login` | Monthly allowance, plus the 5-hour window on Token Pass ($5/month); shown only on featured Token Pass models |
