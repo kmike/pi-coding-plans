@@ -15,8 +15,9 @@
 //     the host with an unhandled rejection.
 //
 // No network is hit: the /api/monitor/usage/quota/limit (z.ai),
-// /coding/v1/usages + /coding/v1/me (Kimi), /api/v1/credits + /api/v1/key
-// (OpenRouter), and /v1/credits (Vercel) responses are faked.
+// /coding/v1/usages + /coding/v1/me (Kimi), /inference/go/v1/usage
+// (OpenCode Go), /api/v1/credits + /api/v1/key (OpenRouter), and
+// /v1/credits (Vercel) responses are faked.
 
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
@@ -119,6 +120,7 @@ const { createJiti } = await import(pathToFileURL(req.resolve("jiti")).href);
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const ext = await jiti.import(join(EXT_DIR, "index.ts"), { default: true });
 const zaiMod = await jiti.import(join(EXT_DIR, "src", "adapters", "zai.ts"));
+const goMod = await jiti.import(join(EXT_DIR, "src", "adapters", "opencode-go.ts"));
 
 // ─── tiny test harness ───────────────────────────────────────────────────────
 let passed = 0, failed = 0;
@@ -159,26 +161,26 @@ const fakePi = () => {
 };
 
 // Mock ctx whose active model is configurable. statuses[] captures setStatus
-// calls. opts.kimiKey / opts.zaiKey / opts.openrouterKey / opts.vercelKey
-// control which providers have an API key (default: kimi only, so the others
-// stay silent in kimi-focused groups; the adapters are quiet on a missing key).
-// opts.entries: number of message
-// entries in the session (0 = fresh, drives auto-downgrade).
-// opts.extraEntries: extra entries to append (e.g. a compaction marker).
-// opts.scopedModels: scoped model list.
+// calls. opts.kimiKey / opts.zaiKey / opts.opencodeGoKey / opts.openrouterKey /
+// opts.vercelKey control which providers have an API key (default: kimi only,
+// so the others stay silent in kimi-focused groups; the adapters are quiet on
+// a missing key). opts.entries: number of message entries in the session
+// (0 = fresh, drives auto-downgrade). opts.extraEntries: extra entries to
+// append (e.g. a compaction marker). opts.scopedModels: scoped model list.
 // The mock mirrors pi's real session shape: EVERY session — including a
 // fresh one — already contains model_change + thinking_level_change meta
 // entries (sdk.js appends them at creation so they survive resume).
 const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
-	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined, openrouterKey = undefined, vercelKey = undefined } = opts;
+	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined, opencodeGoKey = undefined, openrouterKey = undefined, vercelKey = undefined } = opts;
 	const s = [];
 	const notifications = [];
 	const baseUrl =
 		provider === "kimi-coding" ? "https://api.kimi.com/coding"
 		: provider === "zai" ? "https://api.z.ai/api/coding/paas/v4"
+		: provider === "opencode-go" ? "https://opencode.ai/inference/go/openai/v1"
 		: provider === "openrouter" ? "https://openrouter.ai/api/v1"
 		: provider === "vercel-ai-gateway" ? "https://ai-gateway.vercel.sh"
-		: "https://opencode.ai/zen/go/v1";
+		: "https://example.invalid/v1";
 	const ctx = {
 		ui: {
 			theme,
@@ -190,9 +192,10 @@ const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
 			getApiKeyForProvider: async (p) =>
 				p === "kimi-coding" ? kimiKey
 					: p === "zai" ? zaiKey
-						: p === "openrouter" ? openrouterKey
-							: p === "vercel-ai-gateway" ? vercelKey
-								: undefined,
+						: p === "opencode-go" ? opencodeGoKey
+							: p === "openrouter" ? openrouterKey
+								: p === "vercel-ai-gateway" ? vercelKey
+									: undefined,
 			find: (p, id) =>
 				p === "kimi-coding" && id === "k3"
 					? { provider: p, id, contextWindow: 1048576 }
@@ -246,6 +249,15 @@ const tokenLimit = (pct, resetMsFromNow, type = "TOKENS_LIMIT", unit = 3, number
 	type, unit, number, percentage: pct, nextResetTime: Date.now() + resetMsFromNow,
 });
 const zaiPayload = (limits, level = "pro") => ({ success: true, code: 200, data: { level, limits } });
+// OpenCode Go usage payload: 5h / weekly / monthly meters, shape mirrored from
+// the live /inference/go/v1/usage endpoint.
+const goPayload = ({ rolling = 30, weekly = 50, monthly = 60 } = {}) => ({
+	usage: {
+		rolling: { status: "ok", percent: rolling, resetsAt: iso(5 * 3600 * 1000) },
+		weekly: { status: "ok", percent: weekly, resetsAt: iso(7 * 24 * 3600 * 1000) },
+		monthly: { status: "ok", percent: monthly, resetsAt: iso(20 * 24 * 3600 * 1000) },
+	},
+});
 
 // AI Gateway /v1/credits payload with an active $5 Token Pass: monthly
 // allowance 3% used (granted $5, remaining $4.85), 5h window 20% used
@@ -263,12 +275,16 @@ const creditsPayload = (
 	total_used: "0.15",
 });
 
-// Fetch router covering all endpoints. counters: { usages, me, zai, credits, key, vercel }.
+// Fetch router covering all endpoints.
+// counters: { usages, me, zai, go, credits, key, vercel }.
 const fetchRouter = ({
 	counters,
 	kimi = kimiPayload(),
 	zaiLimits = [tokenLimit(42, 3 * 3600 * 1000)],
 	meFails = false,
+	go = goPayload(),
+	goStatus = 200,
+	goBody = undefined,
 	credits = { total_credits: 100.5, total_usage: 25.75 },
 	keyInfo = { limit: null, limit_remaining: null, effective_budget: null },
 	creditsStatus = 200,
@@ -294,6 +310,13 @@ const fetchRouter = ({
 		if (u.endsWith("/api/monitor/usage/quota/limit")) {
 			if (counters) counters.zai++;
 			return jsonResponse(zaiPayload(zaiLimits));
+		}
+		if (u.endsWith("/inference/go/v1/usage") || u.endsWith("/zen/go/v1/usage")) {
+			if (counters) counters.go = (counters.go ?? 0) + 1;
+			if (goStatus !== 200) {
+				return { ok: false, status: goStatus, headers: new Headers({ "content-type": "application/json" }), json: async () => goBody ?? {} };
+			}
+			return jsonResponse(go);
 		}
 		if (u.endsWith("/api/v1/credits")) {
 			if (counters) counters.credits++;
@@ -324,6 +347,160 @@ await group("zai peak hours window", () => {
 	ok(zaiMod.isPeakHours(D(2026, 8, 9, 7, 0)) === false, "Sun 07:00 UTC (weekend) → off-peak");
 });
 
+// ═══ OpenCode Go adapter ═════════════════════════════════════════════════════
+
+// ─── 0b. DeepSeek peak window: Mon–Fri 01:00–04:00 and 06:00–10:00 UTC ─────
+await group("opencode-go DeepSeek peak hours window", () => {
+	const D = (y, m, d, h, mi = 0) => new Date(Date.UTC(y, m - 1, d, h, mi));
+	// 2026-08-03 = Monday, 2026-08-08 = Saturday, 2026-08-09 = Sunday.
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 0, 59)) === false, "Mon 00:59 UTC → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 1, 0)) === true, "boundary start 01:00 UTC inclusive → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 3, 59)) === true, "just before end 03:59 UTC → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 4, 0)) === false, "boundary end 04:00 UTC exclusive → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 5, 59)) === false, "Mon between windows → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 6, 0)) === true, "boundary start 06:00 UTC inclusive → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 9, 59)) === true, "just before end 09:59 UTC → peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 3, 10, 0)) === false, "boundary end 10:00 UTC exclusive → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 8, 2, 0)) === false, "Sat 02:00 UTC (weekend) → off-peak");
+	ok(goMod.isDeepSeekPeakHours(D(2026, 8, 9, 7, 0)) === false, "Sun 07:00 UTC (weekend) → off-peak");
+});
+
+// ─── 0c. peak tag appears only on DeepSeek models during the peak window ──
+await group("opencode-go peak tag is DeepSeek-only and time-gated", () => {
+	const quota = {
+		rows: [
+			{ pct: 30, windowH: 5, resetMs: Date.now() + 3 * 3600 * 1000 },
+			{ pct: 50, windowH: 168, resetMs: Date.now() + 4 * 24 * 3600 * 1000 },
+			{ pct: 60, windowH: 730, resetMs: Date.now() + 20 * 24 * 3600 * 1000 },
+		],
+	};
+	const partsAt = (iso, modelId) => {
+		const RealDate = globalThis.Date;
+		class FixedDate extends RealDate {
+			constructor(...args) {
+				if (args.length === 0) super(iso);
+				else super(...args);
+			}
+		}
+		globalThis.Date = FixedDate;
+		try {
+			const { ctx } = usageCtx("opencode-go", modelId, { opencodeGoKey: "GO" });
+			return goMod.opencodeGoAdapter.parts(ctx, quota);
+		} finally {
+			globalThis.Date = RealDate;
+		}
+	};
+	const hasPeak = (parts) => parts.some((p) => p.includes("<warning>peak</>"));
+
+	ok(hasPeak(partsAt("2026-08-03T02:00:00Z", "deepseek-v4.1-flash")), "Mon 02:00 UTC + deepseek-v4.1-flash → peak tag");
+	ok(hasPeak(partsAt("2026-08-03T07:00:00Z", "deepseek-v4-pro")), "Mon 07:00 UTC + deepseek-v4-pro → peak tag");
+	ok(hasPeak(partsAt("2026-08-03T08:30:00Z", "deepseek-v4.1-flash-fast")), "Mon 08:30 UTC + deepseek-v4.1-flash-fast → peak tag");
+	ok(!hasPeak(partsAt("2026-08-03T02:00:00Z", "glm-5.3")), "Mon 02:00 UTC + non-DeepSeek model → no peak tag");
+	ok(!hasPeak(partsAt("2026-08-03T04:30:00Z", "deepseek-v4.1-flash")), "Mon 04:30 UTC + DeepSeek → no peak tag");
+	ok(!hasPeak(partsAt("2026-08-08T02:00:00Z", "deepseek-v4.1-flash")), "Sat 02:00 UTC + DeepSeek → no peak tag");
+	ok(!hasPeak(partsAt("2026-08-03T02:00:00Z", "kimi-k3")), "Mon 02:00 UTC + kimi-k3 → no peak tag");
+});
+
+// ─── 0d. opencode-go lifecycle: usage meters render, shutdown clears ──────
+await group("opencode-go usage status lifecycle", async () => {
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" });
+	const qf = { usages: 0, me: 0, zai: 0, go: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf, go: goPayload({ rolling: 30, weekly: 50, monthly: 60 }) });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.go === 1, `session_start fetches Go usage once (got ${qf.go})`);
+	ok(qf.usages === 0 && qf.me === 0 && qf.zai === 0, `other plan endpoints untouched (got ${JSON.stringify(qf)})`);
+	const last = statuses[statuses.length - 1];
+	ok(last && last.key === "coding-plans" && /OpenCode Go/.test(last.text), `renders OpenCode Go label (got ${JSON.stringify(last)})`);
+	ok(last && /30%/.test(last.text) && /50%/.test(last.text) && /60%/.test(last.text), `renders rolling/weekly/monthly percentages (got ${JSON.stringify(last)})`);
+	ok(last && /30%.*5h/.test(last.text) && /50%.*7d/.test(last.text) && /60%.*20d/.test(last.text), `renders window reset tags (got ${JSON.stringify(last)})`);
+
+	const before = qf.go;
+	statuses.length = 0;
+	await inst.fire("session_shutdown", {}, ctx);
+	const cleared = statuses[statuses.length - 1];
+	ok(cleared && cleared.key === "coding-plans" && cleared.text === undefined, `session_shutdown clears the status (got ${JSON.stringify(cleared)})`);
+	await new Promise((r) => setTimeout(r, 30));
+	ok(qf.go === before, `no further Go fetch after shutdown (got ${qf.go})`);
+
+	// Missing Go key: silent, no fetch, no error line.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: null }));
+	qf.go = 0;
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.go === 0, `no Go key fetches nothing (got ${qf.go})`);
+	const quiet = statuses[statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `no Go key shows nothing (got ${JSON.stringify(quiet)})`);
+
+	// Malformed usage payload surfaces as an error, not a bare label.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" }));
+	globalThis.fetch = fetchRouter({ go: { usage: {} } });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	const errored = statuses[statuses.length - 1];
+	ok(errored && /OpenCode Go unexpected response/.test(errored.text), `malformed payload shows an error (got ${JSON.stringify(errored)})`);
+});
+
+// ─── 0e. opencode-go edge cases: exhausted/empty meters, 403, path fallback ──
+await group("opencode-go usage status edge cases", async () => {
+	// A rate-limited (100%) weekly meter and a 0% rolling meter with no
+	// resetsAt must render cleanly — red/bold at 100%, no "NaNd" at 0%.
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" });
+	const payload = {
+		usage: {
+			rolling: { status: "ok", percent: 0 },
+			weekly: { status: "rate-limited", percent: 100, resetsAt: iso(2 * 24 * 3600 * 1000) },
+			monthly: { status: "ok", percent: 83, resetsAt: iso(28 * 24 * 3600 * 1000) },
+		},
+	};
+	globalThis.fetch = fetchRouter({ go: payload });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	let last = statuses[statuses.length - 1];
+	ok(last && /0%/.test(last.text) && !/NaN/.test(last.text), `0% without resetsAt renders no NaN (got ${JSON.stringify(last)})`);
+	ok(last && /<error>\*100%\*<\/>/.test(last.text), `rate-limited 100% is bold red (got ${JSON.stringify(last)})`);
+
+	// 403 with an entitlement message: shown as a short error, not "HTTP 403",
+	// and without doubling the "OpenCode Go" label prefix.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" }));
+	globalThis.fetch = fetchRouter({
+		goStatus: 403,
+		goBody: { type: "error", error: { type: "EntitlementError", message: "OpenCode Go subscription required." } },
+	});
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /OpenCode Go subscription required/.test(last.text), `403 entitlement message shown (got ${JSON.stringify(last)})`);
+	ok(last && !/OpenCode Go OpenCode Go/.test(last.text), `label not doubled (got ${JSON.stringify(last)})`);
+
+	// 404 on the documented path falls back to the older /zen path.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("opencode-go", "deepseek-v4.1-flash", { opencodeGoKey: "GO" }));
+	const seen = [];
+	globalThis.fetch = async (url) => {
+		seen.push(String(url));
+		if (String(url).endsWith("/inference/go/v1/usage")) return { ok: false, status: 404, headers: new Headers(), text: async () => "" };
+		return jsonResponse(goPayload());
+	};
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(seen.length === 2 && seen[1].endsWith("/zen/go/v1/usage"), `404 falls back to /zen usage path (got ${JSON.stringify(seen)})`);
+	last = statuses[statuses.length - 1];
+	ok(last && /30%/.test(last.text), `fallback payload renders (got ${JSON.stringify(last)})`);
+});
+
 // ─── 1. zai lifecycle: session_start shows, session_shutdown clears ──────────
 await group("zai usage status lifecycle", async () => {
 	let inst = fakePi();
@@ -351,7 +528,7 @@ await group("zai usage status lifecycle", async () => {
 	// Unhandled provider active: reconcile() stops, so no status line, no fetch.
 	inst = fakePi();
 	ext(inst.pi);
-	({ ctx, statuses } = usageCtx("opencode-go", "glm-5.2", { zaiKey: "KEY" }));
+	({ ctx, statuses } = usageCtx("other-provider", "glm-5.2", { zaiKey: "KEY" }));
 	qf.zai = 0;
 	globalThis.fetch = fetchRouter({ counters: qf });
 	await inst.fire("session_start", {}, ctx);
@@ -928,7 +1105,7 @@ await group("provider switch is immediate and cache-aware", async () => {
 
 	// Cycling through a non-plan provider also keeps the cache: the row is
 	// removed immediately (stop) but the data survives for the return trip.
-	const op = usageCtx("opencode-go", "glm-5.2", { zaiKey: "KEY" });
+	const op = usageCtx("other-provider", "glm-5.2", { zaiKey: "KEY" });
 	await fire("model_select", {}, op.ctx);
 	const cleared = op.statuses[op.statuses.length - 1];
 	ok(cleared && cleared.text === undefined, `row removed immediately on a non-plan provider (got ${JSON.stringify(cleared)})`);
