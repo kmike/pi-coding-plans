@@ -17,7 +17,8 @@
 // No network is hit: the /api/monitor/usage/quota/limit +
 // /api/biz/subscription/list (z.ai), /coding/v1/usages + /coding/v1/me (Kimi),
 // /inference/go/v1/usage (OpenCode Go), /api/v1/credits + /api/v1/key
-// (OpenRouter), and /v1/credits (Vercel) responses are faked.
+// (OpenRouter), /v1/credits (Vercel), and /v1/usage/t3code (RouterPlus)
+// responses are faked.
 
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
@@ -127,6 +128,7 @@ const ext = await jiti.import(join(EXT_DIR, "index.ts"), { default: true });
 const zaiMod = await jiti.import(join(EXT_DIR, "src", "adapters", "zai.ts"));
 const reserveMod = await jiti.import(join(EXT_DIR, "src", "zai-reserve.ts"));
 const goMod = await jiti.import(join(EXT_DIR, "src", "adapters", "opencode-go.ts"));
+const routerplusMod = await jiti.import(join(EXT_DIR, "src", "adapters", "routerplus.ts"));
 
 // ─── tiny test harness ───────────────────────────────────────────────────────
 let passed = 0, failed = 0;
@@ -168,16 +170,16 @@ const fakePi = () => {
 
 // Mock ctx whose active model is configurable. statuses[] captures setStatus
 // calls. opts.kimiKey / opts.zaiKey / opts.opencodeGoKey / opts.openrouterKey /
-// opts.vercelKey control which providers have an API key (default: kimi only,
-// so the others stay silent in kimi-focused groups; the adapters are quiet on
-// a missing key). opts.entries: number of message entries in the session
+// opts.vercelKey / opts.routerplusKey control which providers have an API key
+// (default: kimi only, so the others stay silent in kimi-focused groups; the
+// adapters are quiet on a missing key). opts.entries: number of message entries in the session
 // (0 = fresh, drives auto-downgrade). opts.extraEntries: extra entries to
 // append (e.g. a compaction marker). opts.scopedModels: scoped model list.
 // The mock mirrors pi's real session shape: EVERY session — including a
 // fresh one — already contains model_change + thinking_level_change meta
 // entries (sdk.js appends them at creation so they survive resume).
 const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
-	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined, opencodeGoKey = undefined, openrouterKey = undefined, vercelKey = undefined } = opts;
+	const { entries = 0, scopedModels = [], extraEntries = [], kimiKey = "KEY", zaiKey = undefined, opencodeGoKey = undefined, openrouterKey = undefined, vercelKey = undefined, routerplusKey = undefined } = opts;
 	const s = [];
 	const notifications = [];
 	let abortCount = 0;
@@ -187,6 +189,7 @@ const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
 		: provider === "opencode-go" ? "https://opencode.ai/inference/go/openai/v1"
 		: provider === "openrouter" ? "https://openrouter.ai/api/v1"
 		: provider === "vercel-ai-gateway" ? "https://ai-gateway.vercel.sh"
+		: provider === "routerplus" ? "https://api.routerplus.com/v1"
 		: "https://example.invalid/v1";
 	const ctx = {
 		ui: {
@@ -202,6 +205,7 @@ const usageCtx = (provider = "kimi-coding", modelId = "k3", opts = {}) => {
 						: p === "opencode-go" ? opencodeGoKey
 							: p === "openrouter" ? openrouterKey
 								: p === "vercel-ai-gateway" ? vercelKey
+								: p === "routerplus" ? routerplusKey
 									: undefined,
 			find: (p, id) =>
 				p === "kimi-coding" && id === "k3"
@@ -294,8 +298,47 @@ const creditsPayload = (
 	total_used: "0.15",
 });
 
+// RouterPlus /v1/usage/t3code payload: monthly pass window (by default 40%
+// used, resetting 20d from now), plus an optional first-24-hour cap window.
+// `pass: false` returns an account with no pass window (no active pass or a
+// key that cannot see the balance). `resetMsFromNow: null` omits resetsAt.
+const routerplusPayload = (
+	{
+		usedPercent = 40,
+		resetMsFromNow = 20 * 24 * 3600 * 1000,
+		firstDay = undefined,
+		pass = true,
+	} = {},
+) => {
+	const windows = [];
+	if (firstDay) {
+		windows.push({
+			id: "pass-first-day",
+			kind: "other",
+			label: "First 24 hours, $51.89 left",
+			usedPercent: firstDay.usedPercent,
+			...(firstDay.resetMsFromNow !== null
+				? { resetsAt: iso(firstDay.resetMsFromNow ?? 23 * 3600 * 1000) }
+				: {}),
+		});
+	}
+	if (pass) {
+		windows.push({
+			id: "pass",
+			kind: "monthly",
+			label: "Pass Plus, $259.89 left",
+			usedPercent,
+			...(resetMsFromNow !== null ? { resetsAt: iso(resetMsFromNow) } : {}),
+		});
+	}
+	return {
+		version: 1,
+		accounts: [{ id: "routerplus", label: "RouterPlus (RouterPlus Pass)", windows }],
+	};
+};
+
 // Fetch router covering all endpoints. counters include usages, me, zai, sub,
-// go, credits, key, and vercel.
+// go, credits, key, vercel, and routerplus.
 const fetchRouter = ({
 	counters,
 	kimi = kimiPayload(),
@@ -311,9 +354,18 @@ const fetchRouter = ({
 	keyInfo = { limit: null, limit_remaining: null, effective_budget: null },
 	creditsStatus = 200,
 	vercel = creditsPayload(),
+	routerplus = routerplusPayload(),
+	routerplusStatus = 200,
 } = {}) =>
 	async (url) => {
 		const u = String(url);
+		if (u.endsWith("/v1/usage/t3code")) {
+			if (counters) counters.routerplus = (counters.routerplus ?? 0) + 1;
+			if (routerplusStatus !== 200) {
+				return { ok: false, status: routerplusStatus, headers: new Headers(), text: async () => "" };
+			}
+			return jsonResponse(routerplus);
+		}
 		// Exact host: OpenRouter's /api/v1/credits also ends in /v1/credits.
 		if (u === "https://ai-gateway.vercel.sh/v1/credits") {
 			if (counters) counters.vercel = (counters.vercel ?? 0) + 1;
@@ -1174,6 +1226,160 @@ await group("vercel token pass Plus, monthly math, and errors", async () => {
 	await new Promise((r) => setTimeout(r, 20));
 	last = statuses[statuses.length - 1];
 	ok(last && /Token Pass HTTP 401/.test(last.text), `HTTP error rendered (got ${JSON.stringify(last)})`);
+});
+
+// ═══ routerplus pass adapter ═════════════════════════════════════════════════
+
+// ─── 6h. routerplus lifecycle: pass windows render, shutdown clears ──────────
+await group("routerplus pass usage status lifecycle", async () => {
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" });
+	const qf = { usages: 0, me: 0, zai: 0, routerplus: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.routerplus === 1, `session_start fetches RouterPlus usage once (got ${qf.routerplus})`);
+	ok(qf.usages === 0 && qf.me === 0 && qf.zai === 0, `other endpoints untouched (got ${JSON.stringify(qf)})`);
+	const last = statuses[statuses.length - 1];
+	ok(last && last.key === "coding-plans" && /RouterPlus Pass/.test(last.text), `renders "RouterPlus Pass …" (got ${JSON.stringify(last)})`);
+	ok(last && /40%/.test(last.text) && /20d/.test(last.text), `renders monthly pct and reset tag (got ${JSON.stringify(last)})`);
+	ok(last && !/NaN/i.test(last.text), `no NaN in output (got ${JSON.stringify(last)})`);
+	ok(last && last.text.startsWith("<dim>[</>") && last.text.endsWith("<dim>]\u00A0</>"), `wrapped in dim brackets + trailing NBSP (got ${JSON.stringify(last)})`);
+
+	const before = qf.routerplus;
+	statuses.length = 0;
+	await inst.fire("session_shutdown", {}, ctx);
+	const cleared = statuses[statuses.length - 1];
+	ok(cleared && cleared.key === "coding-plans" && cleared.text === undefined, `session_shutdown clears the status (got ${JSON.stringify(cleared)})`);
+	await new Promise((r) => setTimeout(r, 30));
+	ok(qf.routerplus === before, `no further fetch after shutdown (got ${qf.routerplus})`);
+
+	// No routerplus key: silent, no error line, no fetch.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: null }));
+	qf.routerplus = 0;
+	globalThis.fetch = fetchRouter({ counters: qf });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.routerplus === 0, `no routerplus key fetches nothing (got ${qf.routerplus})`);
+	const quiet = statuses[statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `no routerplus key shows nothing (got ${JSON.stringify(quiet)})`);
+
+	// Key present but no pass window: silent, not an error.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+	qf.routerplus = 0;
+	globalThis.fetch = fetchRouter({ counters: qf, routerplus: routerplusPayload({ pass: false }) });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.routerplus === 1, `no pass window still checks the endpoint (got ${qf.routerplus})`);
+	const noPass = statuses[statuses.length - 1];
+	ok(!noPass || noPass.text === undefined, `no pass window shows nothing (got ${JSON.stringify(noPass)})`);
+});
+
+// ─── 6i. routerplus activates only on the pass-covered model ────────────────
+await group("routerplus pass activates only on DeepSeek V4.1 Flash 1214", async () => {
+	const { pi, fire } = fakePi();
+	ext(pi);
+	const qf = { usages: 0, me: 0, zai: 0, routerplus: 0 };
+	globalThis.fetch = fetchRouter({ counters: qf });
+
+	// Another RouterPlus model bills credit, not the pass: no fetch, no row.
+	const other = usageCtx("routerplus", "moonshotai/kimi-k3", { routerplusKey: "KEY" });
+	await fire("session_start", {}, other.ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.routerplus === 0, `non-pass model fetches nothing (got ${qf.routerplus})`);
+	const quiet = other.statuses[other.statuses.length - 1];
+	ok(!quiet || quiet.text === undefined, `non-pass model shows nothing (got ${JSON.stringify(quiet)})`);
+
+	// Pass model on the same provider: row appears.
+	const feat = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" });
+	await fire("model_select", {}, feat.ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	const shown = feat.statuses[feat.statuses.length - 1];
+	ok(shown && /RouterPlus Pass/.test(shown.text) && /40%/.test(shown.text), `pass model shows the row (got ${JSON.stringify(shown)})`);
+	ok(qf.routerplus === 1, `pass model fetches usage (got ${qf.routerplus})`);
+
+	// Same provider, non-pass model, same ctx object: row cleared immediately.
+	const before = qf.routerplus;
+	feat.ctx.model = { ...feat.ctx.model, id: "moonshotai/kimi-k3" };
+	await fire("model_select", {}, feat.ctx);
+	const cleared = feat.statuses[feat.statuses.length - 1];
+	ok(cleared && cleared.text === undefined, `row cleared on non-pass model (got ${JSON.stringify(cleared)})`);
+
+	// Back to the pass model on the same ctx within the poll window: cached
+	// row returns without a refetch.
+	feat.ctx.model = { ...feat.ctx.model, id: "deepseek/deepseek-v4.1-flash-1214" };
+	await fire("model_select", {}, feat.ctx);
+	const restored = feat.statuses[feat.statuses.length - 1];
+	ok(restored && /RouterPlus Pass/.test(restored.text), `row restored from cache (got ${JSON.stringify(restored)})`);
+	await new Promise((r) => setTimeout(r, 20));
+	ok(qf.routerplus === before, `fresh cache reused — no refetch (got ${qf.routerplus}, want ${before})`);
+});
+
+// ─── 6j. routerplus edge cases: first-day window, 0%, 100%, errors ──────────
+await group("routerplus pass first-day window, edge values, and errors", async () => {
+	// First-day cap window renders before the monthly window (shorter first).
+	let inst = fakePi();
+	ext(inst.pi);
+	let { ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" });
+	globalThis.fetch = fetchRouter({
+		routerplus: routerplusPayload({
+			usedPercent: 40,
+			firstDay: { usedPercent: 25, resetMsFromNow: 23 * 3600 * 1000 },
+		}),
+	});
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	let last = statuses[statuses.length - 1];
+	ok(last && /25%/.test(last.text) && /40%/.test(last.text), `renders both pass windows (got ${JSON.stringify(last)})`);
+	ok(last && last.text.indexOf("25%") < last.text.indexOf("40%"), `first-day window rendered before monthly (got ${JSON.stringify(last)})`);
+	ok(last && /25%.*23h/.test(last.text), `first-day reset tag renders (got ${JSON.stringify(last)})`);
+
+	// 0% with no resetsAt must not render "NaNd".
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ routerplus: routerplusPayload({ usedPercent: 0, resetMsFromNow: null }) });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /0%/.test(last.text) && !/NaN/i.test(last.text), `0% without reset renders no NaN (got ${JSON.stringify(last)})`);
+
+	// Exhausted pass: 100% is bold red.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ routerplus: routerplusPayload({ usedPercent: 100, resetMsFromNow: 3 * 3600 * 1000 }) });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /<error>\*100%\*<\/>/.test(last.text), `exhausted 100% is bold red (got ${JSON.stringify(last)})`);
+
+	// HTTP error renders label + error.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ routerplusStatus: 401 });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /RouterPlus Pass HTTP 401/.test(last.text), `HTTP error rendered (got ${JSON.stringify(last)})`);
+
+	// Malformed pass row surfaces an error instead of a bare label.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+	globalThis.fetch = fetchRouter({
+		routerplus: { version: 1, accounts: [{ id: "routerplus", windows: [{ id: "pass", resetsAt: iso(3 * 3600 * 1000) }] }] },
+	});
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && /RouterPlus Pass unexpected response/.test(last.text), `malformed pass row shows an error (got ${JSON.stringify(last)})`);
 });
 
 // ═══ cross-plan ══════════════════════════════════════════════════════════════
