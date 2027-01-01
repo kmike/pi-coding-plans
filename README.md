@@ -2,14 +2,7 @@
 
 Coding-plan usage and prepaid credit balances in [pi](https://github.com/earendil-works/pi)'s footer — keep an eye on your quota or balance while you work.
 
-```
-[zai Pro V3 42% 3h · 11% 6d]
-[Kimi Allegretto · auto · 3% 45m · 1% 6d]
-[OpenCode Go 30% 3h · 50% 4d · 80% 20d]
-[Token Pass 20% 3h · 3% 30d]
-[Pass Plus, $259.89 left 1% 24h · 0% 31d]
-[OpenRouter · $75.25]
-```
+![Example pi footer rows for each supported provider](assets/footer-example.png)
 
 Each quota window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate. The OpenRouter row shows your remaining prepaid balance in US dollars: green is comfortable, yellow is below $5, red is exhausted.
 
