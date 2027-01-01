@@ -31,10 +31,10 @@
  *     }]
  *   }
  *
- * `usedPercent` is 0–100. The plan tier (`Pass`, `Pass Plus` or `Pass Max`)
- * is the prefix of the `pass` window's display label before the comma; there
- * is no separate tier field, so an unrecognized label falls back to the
- * generic "RouterPlus Pass" name (including "Pass renewal not paid"). The
+ * `usedPercent` is 0–100. The `pass` window's `label` is free-form display
+ * text ("Pass Plus, $259.89 left", or "Pass renewal not paid" when the
+ * renewal failed); show it verbatim rather than parsing a plan name out of
+ * it, with "RouterPlus Pass" as the fallback when absent. The
  * `pass-first-day` window is the 20% cap that applies during the first 24
  * hours after buying or upgrading a pass; it is absent after that. Keys
  * without balance visibility and keys with a routing policy do not get a
@@ -66,7 +66,7 @@ interface PassRow {
 
 export interface RouterPlusPassCache {
 	rows: PassRow[];
-	plan?: string;
+	label?: string;
 }
 
 function toNum(v: unknown): number | undefined {
@@ -85,13 +85,6 @@ function endpointUrl(ctx: any): string {
 		/* ignore */
 	}
 	return "https://api.routerplus.com/v1/usage/t3code";
-}
-
-/** Plan tier from the pass window label ("Pass Plus, $259.89 left" → "Pass Plus"). */
-function passPlan(label: unknown): string | undefined {
-	if (typeof label !== "string") return undefined;
-	const prefix = label.split(",", 1)[0].trim();
-	return /^Pass(?: Plus| Max)?$/.test(prefix) ? prefix : undefined;
 }
 
 function parsePayload(json: any): RouterPlusPassCache | undefined {
@@ -115,7 +108,10 @@ function parsePayload(json: any): RouterPlusPassCache | undefined {
 		const resetMs = typeof w.resetsAt === "string" ? Date.parse(w.resetsAt) : NaN;
 		rows.push({ pct: Math.round(used), windowH, resetMs });
 	}
-	return { rows, plan: passPlan(passWindow.label) };
+	const label = typeof passWindow.label === "string" && passWindow.label.trim()
+		? passWindow.label.trim()
+		: undefined;
+	return { rows, label };
 }
 
 export const routerplusAdapter: PlanAdapter<RouterPlusPassCache> = {
@@ -141,8 +137,7 @@ export const routerplusAdapter: PlanAdapter<RouterPlusPassCache> = {
 
 	parts(ctx: any, cached: RouterPlusPassCache): string[] {
 		const theme = ctx.ui.theme;
-		const label = cached.plan ? `RouterPlus ${cached.plan}` : "RouterPlus Pass";
-		const parts = [theme.fg("dim", label)];
+		const parts = [theme.fg("dim", cached.label ?? "RouterPlus Pass")];
 		for (const row of cached.rows) {
 			parts.push(windowPart(theme, row.pct, row.windowH, row.resetMs - Date.now()));
 		}
