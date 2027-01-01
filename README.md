@@ -2,14 +2,7 @@
 
 Coding-plan usage and prepaid credit balances in [pi](https://github.com/earendil-works/pi)'s footer — keep an eye on your quota or balance while you work.
 
-```
-[zai Pro V3 42% 3h · 11% 6d]
-[Kimi Allegretto · auto · 3% 45m · 1% 6d]
-[OpenCode Go 30% 3h · 50% 4d · 80% 20d]
-[Token Pass 20% 3h · 3% 30d]
-[Pass Plus, $259.89 left 1% 24h · 0% 31d]
-[OpenRouter · $75.25]
-```
+![Example pi footer rows for each supported provider](assets/footer-example.png)
 
 Each quota window shows how much of the quota is used and when it resets. Colors track your pace, not just the level: green is comfortable, yellow means you're trending toward the cap, red means you'll hit the cap before the reset at your current rate. The OpenRouter row shows your remaining prepaid balance in US dollars: green is comfortable, yellow is below $5, red is exhausted.
 
@@ -21,12 +14,12 @@ There is nothing to set up or enable. As soon as a supported provider is configu
 
 | pi provider | API key | What you see |
 |---|---|---|
+| `opencode-go` — OpenCode Go | `OPENCODE_API_KEY` | 5-hour, weekly and monthly allowance, `peak` tag on DeepSeek models during weekday peak hours (2× allowance multiplier) |
+| `openrouter` — OpenRouter | `OPENROUTER_API_KEY` or `/login openrouter` | Remaining prepaid credit balance in USD, capped by any per-key limit |
+| `vercel-ai-gateway` — Vercel Token Pass | `AI_GATEWAY_API_KEY` or `/login` | Monthly allowance, plus the 5-hour window on Token Pass ($5/month); shown only on featured Token Pass models |
 | `zai` — ZAI Coding Plan (global) | `ZAI_API_KEY` | 5-hour and weekly quota, plan tier and generation (V1/V2/V3), `peak` tag during weekday peak hours |
 | `kimi-coding` — Kimi For Coding | `KIMI_API_KEY` | 5-hour and weekly quota, plan name |
-| `opencode-go` — OpenCode Go | `OPENCODE_API_KEY` | 5-hour, weekly and monthly allowance, `peak` tag on DeepSeek models during weekday peak hours (2× allowance multiplier) |
-| `vercel-ai-gateway` — Vercel Token Pass | `AI_GATEWAY_API_KEY` or `/login` | Monthly allowance, plus the 5-hour window on Token Pass ($5/month); shown only on featured Token Pass models |
 | `routerplus` — RouterPlus Pass | `models.json` provider `apiKey` | Monthly allowance, plus the first-day 20% cap during the first 24 hours, the pass status label from the API; shown only on `deepseek/deepseek-v4.1-flash-1214` |
-| `openrouter` — OpenRouter | `OPENROUTER_API_KEY` or `/login openrouter` | Remaining prepaid credit balance in USD, capped by any per-key limit |
 
 (The z.ai China endpoint, `zai-coding-cn`, is not supported yet.)
 
