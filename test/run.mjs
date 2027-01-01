@@ -307,6 +307,7 @@ const routerplusPayload = (
 		resetMsFromNow = 20 * 24 * 3600 * 1000,
 		firstDay = undefined,
 		pass = true,
+		label = "Pass Plus, $259.89 left",
 	} = {},
 ) => {
 	const windows = [];
@@ -325,7 +326,7 @@ const routerplusPayload = (
 		windows.push({
 			id: "pass",
 			kind: "monthly",
-			label: "Pass Plus, $259.89 left",
+			label,
 			usedPercent,
 			...(resetMsFromNow !== null ? { resetsAt: iso(resetMsFromNow) } : {}),
 		});
@@ -1241,7 +1242,7 @@ await group("routerplus pass usage status lifecycle", async () => {
 	ok(qf.routerplus === 1, `session_start fetches RouterPlus usage once (got ${qf.routerplus})`);
 	ok(qf.usages === 0 && qf.me === 0 && qf.zai === 0, `other endpoints untouched (got ${JSON.stringify(qf)})`);
 	const last = statuses[statuses.length - 1];
-	ok(last && last.key === "coding-plans" && /RouterPlus Pass/.test(last.text), `renders "RouterPlus Pass …" (got ${JSON.stringify(last)})`);
+	ok(last && last.key === "coding-plans" && /Pass Plus, \$259\.89 left/.test(last.text), `renders the API label (got ${JSON.stringify(last)})`);
 	ok(last && /40%/.test(last.text) && /20d/.test(last.text), `renders monthly pct and reset tag (got ${JSON.stringify(last)})`);
 	ok(last && !/NaN/i.test(last.text), `no NaN in output (got ${JSON.stringify(last)})`);
 	ok(last && last.text.startsWith("<dim>[</>") && last.text.endsWith("<dim>]\u00A0</>"), `wrapped in dim brackets + trailing NBSP (got ${JSON.stringify(last)})`);
@@ -1299,7 +1300,7 @@ await group("routerplus pass activates only on DeepSeek V4.1 Flash 1214", async 
 	await fire("model_select", {}, feat.ctx);
 	await new Promise((r) => setTimeout(r, 20));
 	const shown = feat.statuses[feat.statuses.length - 1];
-	ok(shown && /RouterPlus Pass/.test(shown.text) && /40%/.test(shown.text), `pass model shows the row (got ${JSON.stringify(shown)})`);
+	ok(shown && /Pass Plus, \$259\.89 left/.test(shown.text) && /40%/.test(shown.text), `pass model shows the row (got ${JSON.stringify(shown)})`);
 	ok(qf.routerplus === 1, `pass model fetches usage (got ${qf.routerplus})`);
 
 	// Same provider, non-pass model, same ctx object: row cleared immediately.
@@ -1314,7 +1315,7 @@ await group("routerplus pass activates only on DeepSeek V4.1 Flash 1214", async 
 	feat.ctx.model = { ...feat.ctx.model, id: "deepseek/deepseek-v4.1-flash-1214" };
 	await fire("model_select", {}, feat.ctx);
 	const restored = feat.statuses[feat.statuses.length - 1];
-	ok(restored && /RouterPlus Pass/.test(restored.text), `row restored from cache (got ${JSON.stringify(restored)})`);
+	ok(restored && /Pass Plus, \$259\.89 left/.test(restored.text), `row restored from cache (got ${JSON.stringify(restored)})`);
 	await new Promise((r) => setTimeout(r, 20));
 	ok(qf.routerplus === before, `fresh cache reused — no refetch (got ${qf.routerplus}, want ${before})`);
 });
@@ -1379,6 +1380,35 @@ await group("routerplus pass first-day window, edge values, and errors", async (
 	await new Promise((r) => setTimeout(r, 20));
 	last = statuses[statuses.length - 1];
 	ok(last && /RouterPlus Pass unexpected response/.test(last.text), `malformed pass row shows an error (got ${JSON.stringify(last)})`);
+
+	// The API's free-form pass label is rendered verbatim (not parsed):
+	// plan tiers and the renewal-failure message all come through unchanged.
+	const labelCases = [
+		"Pass, $125 left",
+		"Pass Plus, $259.89 left",
+		"Pass Max, $1,500 left",
+		"Pass renewal not paid",
+	];
+	for (const label of labelCases) {
+		inst = fakePi();
+		ext(inst.pi);
+		({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+		globalThis.fetch = fetchRouter({ routerplus: routerplusPayload({ label }) });
+		await inst.fire("session_start", {}, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		last = statuses[statuses.length - 1];
+		ok(last && last.text.includes(`<dim>${label}</>`), `label "${label}" renders verbatim (got ${JSON.stringify(last)})`);
+	}
+
+	// Missing or blank label falls back to the generic row name.
+	inst = fakePi();
+	ext(inst.pi);
+	({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+	globalThis.fetch = fetchRouter({ routerplus: routerplusPayload({ label: "   " }) });
+	await inst.fire("session_start", {}, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	last = statuses[statuses.length - 1];
+	ok(last && last.text.includes("<dim>RouterPlus Pass</>"), `blank label falls back to RouterPlus Pass (got ${JSON.stringify(last)})`);
 });
 
 // ═══ cross-plan ══════════════════════════════════════════════════════════════
