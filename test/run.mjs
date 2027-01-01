@@ -307,6 +307,7 @@ const routerplusPayload = (
 		resetMsFromNow = 20 * 24 * 3600 * 1000,
 		firstDay = undefined,
 		pass = true,
+		label = "Pass Plus, $259.89 left",
 	} = {},
 ) => {
 	const windows = [];
@@ -325,7 +326,7 @@ const routerplusPayload = (
 		windows.push({
 			id: "pass",
 			kind: "monthly",
-			label: "Pass Plus, $259.89 left",
+			label,
 			usedPercent,
 			...(resetMsFromNow !== null ? { resetsAt: iso(resetMsFromNow) } : {}),
 		});
@@ -1241,7 +1242,7 @@ await group("routerplus pass usage status lifecycle", async () => {
 	ok(qf.routerplus === 1, `session_start fetches RouterPlus usage once (got ${qf.routerplus})`);
 	ok(qf.usages === 0 && qf.me === 0 && qf.zai === 0, `other endpoints untouched (got ${JSON.stringify(qf)})`);
 	const last = statuses[statuses.length - 1];
-	ok(last && last.key === "coding-plans" && /RouterPlus Pass/.test(last.text), `renders "RouterPlus Pass …" (got ${JSON.stringify(last)})`);
+	ok(last && last.key === "coding-plans" && /RouterPlus Pass Plus/.test(last.text), `renders "RouterPlus Pass Plus …" (got ${JSON.stringify(last)})`);
 	ok(last && /40%/.test(last.text) && /20d/.test(last.text), `renders monthly pct and reset tag (got ${JSON.stringify(last)})`);
 	ok(last && !/NaN/i.test(last.text), `no NaN in output (got ${JSON.stringify(last)})`);
 	ok(last && last.text.startsWith("<dim>[</>") && last.text.endsWith("<dim>]\u00A0</>"), `wrapped in dim brackets + trailing NBSP (got ${JSON.stringify(last)})`);
@@ -1379,6 +1380,25 @@ await group("routerplus pass first-day window, edge values, and errors", async (
 	await new Promise((r) => setTimeout(r, 20));
 	last = statuses[statuses.length - 1];
 	ok(last && /RouterPlus Pass unexpected response/.test(last.text), `malformed pass row shows an error (got ${JSON.stringify(last)})`);
+
+	// Plan tier comes from the pass window label; unknown or renewal-failed
+	// labels fall back to the generic "RouterPlus Pass" name.
+	const planCases = [
+		["Pass, $125 left", /<dim>RouterPlus Pass<\/>/],
+		["Pass Plus, $259.89 left", /<dim>RouterPlus Pass Plus<\/>/],
+		["Pass Max, $1,500 left", /<dim>RouterPlus Pass Max<\/>/],
+		["Pass renewal not paid", /<dim>RouterPlus Pass<\/>/],
+	];
+	for (const [label, expected] of planCases) {
+		inst = fakePi();
+		ext(inst.pi);
+		({ ctx, statuses } = usageCtx("routerplus", "deepseek/deepseek-v4.1-flash-1214", { routerplusKey: "KEY" }));
+		globalThis.fetch = fetchRouter({ routerplus: routerplusPayload({ label }) });
+		await inst.fire("session_start", {}, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		last = statuses[statuses.length - 1];
+		ok(last && expected.test(last.text) && !/renewal/.test(last.text), `label "${label}" renders plan name (got ${JSON.stringify(last)})`);
+	}
 });
 
 // ═══ cross-plan ══════════════════════════════════════════════════════════════

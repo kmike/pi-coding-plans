@@ -31,10 +31,14 @@
  *     }]
  *   }
  *
- * `usedPercent` is 0–100. The `pass-first-day` window is the 20% cap that
- * applies during the first 24 hours after buying or upgrading a pass; it is
- * absent after that. Keys without balance visibility and keys with a routing
- * policy do not get a `pass` window, so they stay silent like no key.
+ * `usedPercent` is 0–100. The plan tier (`Pass`, `Pass Plus` or `Pass Max`)
+ * is the prefix of the `pass` window's display label before the comma; there
+ * is no separate tier field, so an unrecognized label falls back to the
+ * generic "RouterPlus Pass" name (including "Pass renewal not paid"). The
+ * `pass-first-day` window is the 20% cap that applies during the first 24
+ * hours after buying or upgrading a pass; it is absent after that. Keys
+ * without balance visibility and keys with a routing policy do not get a
+ * `pass` window, so they stay silent like no key.
  *
  * The pass covers one model — DeepSeek V4.1 Flash 1214 — while other models
  * and a key set to credit only bill prepaid credit instead. The row therefore
@@ -62,6 +66,7 @@ interface PassRow {
 
 export interface RouterPlusPassCache {
 	rows: PassRow[];
+	plan?: string;
 }
 
 function toNum(v: unknown): number | undefined {
@@ -82,13 +87,21 @@ function endpointUrl(ctx: any): string {
 	return "https://api.routerplus.com/v1/usage/t3code";
 }
 
+/** Plan tier from the pass window label ("Pass Plus, $259.89 left" → "Pass Plus"). */
+function passPlan(label: unknown): string | undefined {
+	if (typeof label !== "string") return undefined;
+	const prefix = label.split(",", 1)[0].trim();
+	return /^Pass(?: Plus| Max)?$/.test(prefix) ? prefix : undefined;
+}
+
 function parsePayload(json: any): RouterPlusPassCache | undefined {
 	if (!Array.isArray(json?.accounts)) throw new Error("unexpected response");
 	const account = json.accounts.find((a: any) => a?.id === "routerplus") ?? json.accounts[0];
 	if (!account) return undefined;
 	const windows: any[] = Array.isArray(account.windows) ? account.windows : [];
+	const passWindow = windows.find((w) => w?.id === "pass");
 	// No pass window: no active pass (or a key that cannot see it) — silent.
-	if (!windows.some((w) => w?.id === "pass")) return undefined;
+	if (!passWindow) return undefined;
 
 	const rows: PassRow[] = [];
 	for (const [id, windowH] of [["pass-first-day", FIRST_DAY_H], ["pass", MONTH_H]] as const) {
@@ -102,7 +115,7 @@ function parsePayload(json: any): RouterPlusPassCache | undefined {
 		const resetMs = typeof w.resetsAt === "string" ? Date.parse(w.resetsAt) : NaN;
 		rows.push({ pct: Math.round(used), windowH, resetMs });
 	}
-	return { rows };
+	return { rows, plan: passPlan(passWindow.label) };
 }
 
 export const routerplusAdapter: PlanAdapter<RouterPlusPassCache> = {
@@ -128,7 +141,8 @@ export const routerplusAdapter: PlanAdapter<RouterPlusPassCache> = {
 
 	parts(ctx: any, cached: RouterPlusPassCache): string[] {
 		const theme = ctx.ui.theme;
-		const parts = [theme.fg("dim", "RouterPlus Pass")];
+		const label = cached.plan ? `RouterPlus ${cached.plan}` : "RouterPlus Pass";
+		const parts = [theme.fg("dim", label)];
 		for (const row of cached.rows) {
 			parts.push(windowPart(theme, row.pct, row.windowH, row.resetMs - Date.now()));
 		}
