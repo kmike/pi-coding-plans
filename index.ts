@@ -4,10 +4,10 @@
  * One extension, one status key, one active plan at a time: the footer row
  * shows the plan whose provider matches the active model (currently: z.ai GLM
  * Coding Plan, Kimi Code, OpenCode Go, OpenRouter, Vercel Token Pass,
- * RouterPlus Pass). Since
- * activation is keyed on the single active provider (and, for Token Pass and
- * RouterPlus Pass, the active model), exactly one adapter renders at any moment. Plans whose provider
- * isn't active — or which have no API key configured — render nothing.
+ * RouterPlus Pass). Since activation is keyed on the single active provider
+ * (and, for Token Pass and RouterPlus Pass, the active model), exactly one
+ * adapter renders at any moment. Plans whose provider isn't active — or which
+ * have no API key configured — render nothing.
  *
  * Provider switches swap the row synchronously: the old plan's stats
  * vanish the moment the model changes, a dim "label …" placeholder covers

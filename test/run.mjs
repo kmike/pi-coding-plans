@@ -128,7 +128,6 @@ const ext = await jiti.import(join(EXT_DIR, "index.ts"), { default: true });
 const zaiMod = await jiti.import(join(EXT_DIR, "src", "adapters", "zai.ts"));
 const reserveMod = await jiti.import(join(EXT_DIR, "src", "zai-reserve.ts"));
 const goMod = await jiti.import(join(EXT_DIR, "src", "adapters", "opencode-go.ts"));
-const routerplusMod = await jiti.import(join(EXT_DIR, "src", "adapters", "routerplus.ts"));
 
 // ─── tiny test harness ───────────────────────────────────────────────────────
 let passed = 0, failed = 0;
