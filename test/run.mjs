@@ -67,7 +67,7 @@ function findPiRoot() {
 function ensureTypescript(buildDir) {
 	const localTsc = join(buildDir, "node_modules", ".bin", "tsc");
 	if (existsSync(localTsc)) return;
-	const which = spawnSync(process.platform === "win32" ? "where" : "which", ["tsc"]);
+	const which = spawnSync(process.platform === "win32" ? "where" : "which", ["tsc"], { encoding: "utf8" });
 	if (which.status === 0 && which.stdout.trim()) return which.stdout.trim();
 	const r = spawnSync("npm", ["install", "--no-audit", "--no-fund", "--prefix", buildDir, "typescript@5"], { stdio: "inherit" });
 	if (r.status !== 0) throw new Error("Failed to install typescript for the test build.");
